@@ -925,6 +925,64 @@ async function main() {
     check((await stock('BIM-0001')) === 5, '16) editar no cambia la existencia');
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+
+    // Reporte de DELFOS (v0.2.21): "tecleo el código y no lo detecta" y "lo busco, sí está, pero no me deja cobrar con él"
+    console.log('\n17) Venta: código tecleado a mano, buscar por código y tocar un producto agrega ESE producto');
+    await seed([product('12', '7501234500012', 'bubbalo platano', 3, 10), product('300', '12', 'popotes', 1, 99), product('COC-0001', '7501055300075', 'Coca 600', 18, 10)]);
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page).catch(() => {});
+    const qty17 = (sku) => page.evaluate((s) => state.cart.filter((l) => l.sku === s).reduce((a, l) => a + Number(l.qty || 0), 0), sku);
+    const typeSlow = async (text) => { for (const ch of text) { await page.keyboard.type(ch); await page.waitForTimeout(250); } };
+    // a) con el cursor en un botón, tecleando despacio como una persona
+    await page.evaluate(() => document.getElementById('holdTicketBtn').focus());
+    await typeSlow('7501055300075');
+    const field17 = await page.evaluate(() => $('scanInput').value);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    check(field17 === '7501055300075' && (await qty17('COC-0001')) === 1, '17) tecleado a mano después de tocar un botón: llega completo y se agrega', field17);
+    // b) sin el cursor en ningún campo (se tocó el fondo)
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await typeSlow('7501055300075');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    check((await qty17('COC-0001')) === 2, '17) tecleado a mano sin cursor en el campo: no se pierde el primer número');
+    // c) código que no existe: dice cuál leyó
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await typeSlow('999888777');
+    await page.keyboard.press('Enter');
+    check(await toastHas(page, 'No se encontró el código 999888777').then(() => true).catch(() => false), '17) "No se encontró el código 999888777" dice el código que leyó');
+    // d) el buscador encuentra por código (completo, con ceros de más o una parte)
+    for (const q of ['7501055300075', '007501055300075', '5300075']) {
+      await page.fill('#saleSearchInput', q);
+      await page.evaluate(() => renderSaleSearch());
+      check(await page.locator('#saleSearchResults [data-add="COC-0001"]').count() === 1, `17) el buscador encuentra la Coca con "${q}"`);
+    }
+    // e) tocar "bubbalo platano" (identificador 12) agrega bubbalo, no "popotes" (código 12)
+    await page.fill('#saleSearchInput', 'bubbalo');
+    await page.evaluate(() => renderSaleSearch());
+    await page.click('#saleSearchResults [data-add="12"]');
+    await page.waitForTimeout(400);
+    check((await qty17('12')) === 1 && (await qty17('300')) === 0, '17) tocar "bubbalo platano" en la búsqueda agrega bubbalo (no popotes)');
+    await page.fill('#saleSearchInput', '');
+    await page.evaluate(() => renderSaleSearch());
+    await page.click('#cartList [data-inc="12"]');
+    await page.waitForTimeout(400);
+    check((await qty17('12')) === 2 && (await qty17('300')) === 0, '17) el + del ticket suma a bubbalo (no a popotes)');
+    // el escáner con el código 12 sí agrega popotes
+    await page.evaluate(() => { $('scanInput').focus(); $('scanInput').value = '12'; });
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(400);
+    check((await qty17('300')) === 1, '17) escanear "12" agrega popotes (su código)');
+    // f) se cobra y cada uno descuenta lo suyo
+    await pay(page);
+    await page.waitForFunction(() => !state.cart.length, null, { timeout: 8000 }).catch(() => {});
+    check((await stock('COC-0001')) === 8 && (await stock('12')) === 8 && (await stock('300')) === 98 && (await stock('BEB-0001')) === 10,
+      '17) se cobra y descuenta exacto (Coca 10→8, bubbalo 10→8, popotes 99→98, Agua intacta)',
+      JSON.stringify([await stock('COC-0001'), await stock('12'), await stock('300'), await stock('BEB-0001')]));
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();
