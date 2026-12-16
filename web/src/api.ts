@@ -205,6 +205,8 @@ export interface RemotePayload {
   internal_id: string; before: ProductFields; after: ProductFields; undo_of?: string;
   type?: MoveType; quantity?: number; reason?: string; by?: string; active?: boolean;
   barcode?: string; name?: string; category?: string; cost?: number; price?: number; min_stock?: number;
+  // sale_create (prueba)
+  items?: { sku: string; qty: number }[]; paymentMethod?: string;
   // catalog_save
   kind?: CatalogKind; id?: string; old_name?: string; description?: string; abbreviation?: string; phone?: string; notes?: string;
   // user_save (el PIN nunca viene aquí: solo has_pin) y role_permissions
@@ -230,6 +232,12 @@ export async function createProduct(businessId: string, p: NewProduct): Promise<
     p_business_id: businessId, p_barcode: p.barcode, p_name: p.name, p_category: p.category,
     p_cost: p.cost, p_price: p.price, p_min_stock: p.min_stock,
   })) as string;
+}
+
+// Prueba: venta desde el panel. La caja pone los precios y revisa caja abierta y existencia.
+export type PayMethod = 'Efectivo' | 'Tarjeta' | 'Transferencia';
+export async function createSale(businessId: string, items: { sku: string; qty: number }[], payment: PayMethod): Promise<string> {
+  return check(await sb.rpc('panel_create_sale', { p_business_id: businessId, p_items: items, p_payment_method: payment })) as string;
 }
 
 // ---------- catálogos (v0.2.16): los sube la caja; el panel deja órdenes ----------

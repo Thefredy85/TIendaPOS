@@ -28,7 +28,7 @@ export function fieldValue(k: keyof ProductFields, v: string | number | undefine
 export const changedKeys = (after: ProductFields) => Object.keys(after) as (keyof ProductFields)[];
 
 const MOVE_TEXT: Record<MoveType, string> = { entrada_compra: 'Entrada por compra', salida_manual: 'Salida manual', merma: 'Merma' };
-const KNOWN = ['product_edit', 'stock_move', 'product_active', 'product_create', 'catalog_save', 'user_save', 'role_permissions'];
+const KNOWN = ['product_edit', 'stock_move', 'product_active', 'product_create', 'catalog_save', 'user_save', 'role_permissions', 'sale_create'];
 const ROLE_ONE: Record<string, string> = { admin: 'Administrador', encargado: 'Encargado', cajero: 'Cajero' };
 const PERM_ONE: Record<string, string> = { settings: 'Configuración', catalogs: 'Catálogos', products: 'Productos', movements: 'Entradas y salidas', counts: 'Conteos', cashcut: 'Cortes' };
 const CATALOG_ONE: Record<string, string> = { category: 'Categoría', presentation: 'Presentación', unit: 'Unidad', supplier: 'Proveedor' };
@@ -40,6 +40,7 @@ function describe(c: RemoteChange): string {
     const q = Number(p.quantity ?? 0);
     return `${MOVE_TEXT[p.type as MoveType] ?? p.type} ${p.type === 'entrada_compra' ? '+' : '−'}${fmtQty(q)} · ${p.reason ?? ''}`;
   }
+  if (c.type === 'sale_create') return `Venta desde el panel · ${(p.items ?? []).map((l) => `${fmtQty(l.qty)} × ${l.sku}`).join(', ')} · ${p.paymentMethod ?? ''}`;
   if (c.type === 'product_active') return p.active ? 'Activar (vuelve a la venta)' : 'Desactivar (sale de la venta)';
   if (c.type === 'catalog_save') {
     const parts: string[] = [];
@@ -105,6 +106,7 @@ export async function renderModificados(ctx: Ctx, el: HTMLElement) {
       && (c.type === 'stock_move' || (c.type === 'product_edit' && !busy.has(c.payload.internal_id)));
     const title = (c: RemoteChange) => c.type === 'user_save' ? (c.payload.display_name ?? 'Usuario')
       : c.type === 'role_permissions' ? 'Permisos por rol'
+      : c.type === 'sale_create' ? 'Venta desde el panel'
       : c.type === 'product_create' || c.type === 'catalog_save' ? (c.payload.name ?? 'Producto nuevo')
       : names.get(c.payload.internal_id) ?? 'Producto ya no disponible';
 

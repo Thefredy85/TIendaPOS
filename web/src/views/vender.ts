@@ -1,0 +1,179 @@
+import type { Ctx } from '../main';
+import { createSale, listProducts, recentChanges, type PayMethod, type Product, type RemoteChange } from '../api';
+import { askConfirm, codeKey, esc, fmtMoney, fmtQty, icon, paintIcons, toast } from '../ui';
+
+// Prueba: vender desde el panel (celular o computadora). El panel no descuenta nada:
+// deja una orden "sale_create" y la caja la aplica con sus propias reglas y precios
+// (apply_sale_create en src-tauri/src/main.rs). Aquí se ve si quedó o por qué no.
+
+interface Line { p: Product; qty: number }
+const PAYS: PayMethod[] = ['Efectivo', 'Tarjeta', 'Transferencia'];
+
+// BarcodeDetector existe en Chrome para Android; en iPhone se busca o se escribe el código.
+type Detector = { detect(src: CanvasImageSource): Promise<{ rawValue: string }[]> };
+const DetectorCtor = (window as unknown as { BarcodeDetector?: new (o?: unknown) => Detector }).BarcodeDetector;
+
+export async function renderVender(ctx: Ctx, el: HTMLElement) {
+  document.getElementById('sub')!.textContent = 'Vender desde aquí (prueba). La caja registra la venta.';
+  if (!ctx.canManageDevices) {
+    el.innerHTML = '<div class="card empty">Solo el dueño puede vender desde el panel.</div>';
+    return;
+  }
+  el.innerHTML = `<div class="sell">
+      <div class="card pad">
+        <div class="sell-search">
+          <input type="search" id="q" placeholder="Nombre o código de barras" autocomplete="off" enterkeyhint="search">
+          ${DetectorCtor ? `<button class="btn" id="scan">${icon('scan-barcode')} Escanear</button>` : ''}
+        </div>
+        <video id="cam" playsinline muted hidden></video>
+        <ul class="list" id="results"></ul>
+      </div>
+      <div class="card pad">
+        <ul class="list" id="cart"></ul>
+        <div class="sell-total"><span>Total</span><b class="num" id="total">${fmtMoney(0)}</b></div>
+        <div class="sell-pays" id="pays">${PAYS.map((p, i) => `<button class="btn${i === 0 ? ' primary' : ''}" data-pay="${p}">${p}</button>`).join('')}</div>
+        <button class="btn primary sell-go" id="go" disabled>${icon('check')} Cobrar</button>
+        <p class="small muted">El precio y la existencia finales los pone la caja. Si no alcanza o la caja está cerrada, la venta no se registra y aquí te dice por qué.</p>
+      </div>
+      <div id="status"></div>
+    </div>`;
+  paintIcons();
+  const q = el.querySelector<HTMLInputElement>('#q')!;
+  const results = el.querySelector<HTMLElement>('#results')!;
+  const cartEl = el.querySelector<HTMLElement>('#cart')!;
+  const go = el.querySelector<HTMLButtonElement>('#go')!;
+  const status = el.querySelector<HTMLElement>('#status')!;
+  let products: Product[] = [];
+  let cart: Line[] = [];
+  let pay: PayMethod = 'Efectivo';
+  let waiting: string | null = null;
+
+  const load = async () => {
+    try {
+      products = (await listProducts(ctx.business.id)).filter((p) => p.active !== false);
+    } catch (e) {
+      results.innerHTML = `<li class="muted small">No se pudieron cargar los productos: ${esc((e as Error).message)}</li>`;
+    }
+  };
+
+  const total = () => cart.reduce((a, l) => a + (l.p.price ?? 0) * l.qty, 0);
+  const drawCart = () => {
+    cartEl.innerHTML = cart.length ? cart.map((l, i) => `<li>
+        <div class="grow"><div>${esc(l.p.name ?? l.p.internal_id)}</div>
+          <div class="small muted">${fmtMoney(l.p.price)} · hay ${fmtQty(l.p.stock)}</div></div>
+        <div class="sell-qty"><button class="icon-btn" data-dec="${i}" aria-label="Uno menos">${icon('minus')}</button>
+          <b class="num">${fmtQty(l.qty)}</b>
+          <button class="icon-btn" data-inc="${i}" aria-label="Uno más">${icon('plus')}</button></div></li>`).join('')
+      : '<li class="muted small">El ticket está vacío. Busca o escanea un producto.</li>';
+    el.querySelector('#total')!.textContent = fmtMoney(total());
+    go.disabled = !cart.length || waiting !== null;
+    paintIcons();
+    cartEl.querySelectorAll<HTMLElement>('[data-inc]').forEach((b) => { b.onclick = () => add(cart[Number(b.dataset.inc)].p); });
+    cartEl.querySelectorAll<HTMLElement>('[data-dec]').forEach((b) => {
+      b.onclick = () => { const l = cart[Number(b.dataset.dec)]; l.qty -= 1; if (l.qty <= 0) cart = cart.filter((x) => x !== l); drawCart(); };
+    });
+  };
+
+  const add = (p: Product) => {
+    const line = cart.find((l) => l.p.internal_id === p.internal_id);
+    const next = (line?.qty ?? 0) + 1;
+    if (next > (p.stock ?? 0)) toast(`Según la nube solo hay ${fmtQty(p.stock)} de ${p.name ?? 'este producto'}`);
+    if (line) line.qty = next; else cart.push({ p, qty: 1 });
+    drawCart();
+  };
+
+  const search = () => {
+    const text = q.value.trim().toLowerCase();
+    if (!text) { results.innerHTML = ''; return; }
+    const code = codeKey(text);
+    const exact = code ? products.find((p) => codeKey(p.barcode) === code) : undefined;
+    const words = text.split(/\s+/);
+    const found = exact ? [exact] : products.filter((p) => words.every((w) => (p.name ?? '').toLowerCase().includes(w))).slice(0, 8);
+    results.innerHTML = found.length ? found.map((p, i) => `<li class="click" data-r="${i}">
+        <div class="grow"><div>${esc(p.name ?? p.internal_id)}</div><div class="small muted">${esc(p.barcode ?? '')} · hay ${fmtQty(p.stock)}</div></div>
+        <b class="num">${fmtMoney(p.price)}</b></li>`).join('') : '<li class="muted small">No se encontró ese producto.</li>';
+    results.querySelectorAll<HTMLElement>('[data-r]').forEach((li) => {
+      li.onclick = () => { add(found[Number(li.dataset.r)]); q.value = ''; results.innerHTML = ''; q.focus(); };
+    });
+  };
+  q.oninput = search;
+  q.onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
+    const code = codeKey(q.value);
+    const p = code ? products.find((x) => codeKey(x.barcode) === code) : undefined;
+    if (p) { add(p); q.value = ''; results.innerHTML = ''; }
+  };
+
+  el.querySelectorAll<HTMLButtonElement>('[data-pay]').forEach((b) => {
+    b.onclick = () => { pay = b.dataset.pay as PayMethod; el.querySelectorAll('[data-pay]').forEach((x) => x.classList.toggle('primary', x === b)); };
+  });
+
+  // Cámara: lee códigos hasta encontrar uno que exista, luego se apaga
+  const scanBtn = el.querySelector<HTMLButtonElement>('#scan');
+  const video = el.querySelector<HTMLVideoElement>('#cam')!;
+  let stream: MediaStream | null = null;
+  const stopCam = () => { stream?.getTracks().forEach((t) => t.stop()); stream = null; video.hidden = true; };
+  if (scanBtn && DetectorCtor) {
+    scanBtn.onclick = async () => {
+      if (stream) return stopCam();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      } catch {
+        return toast('No se pudo abrir la cámara. Revisa el permiso del navegador.');
+      }
+      video.srcObject = stream;
+      video.hidden = false;
+      await video.play();
+      const det = new DetectorCtor({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39'] });
+      const tick = async () => {
+        if (!stream || !video.isConnected) return stopCam();
+        const codes = await det.detect(video).catch(() => []);
+        const p = codes.map((c) => products.find((x) => codeKey(x.barcode) === codeKey(c.rawValue))).find(Boolean);
+        if (codes.length && !p) toast(`El código ${codes[0].rawValue} no está en los productos`);
+        if (p) { add(p); stopCam(); return; }
+        setTimeout(tick, codes.length ? 1500 : 250);
+      };
+      void tick();
+    };
+  }
+
+  // Seguimiento de la orden: tiempo real + revisión cada 5 s por si el aviso no llega
+  const PILL: Record<RemoteChange['status'], string> = { pendiente: 'wait', aplicado: 'ok', rechazado: 'bad', cancelado: 'off' };
+  const check = async () => {
+    if (!waiting) return;
+    const c = (await recentChanges(ctx.business.id, 1).catch(() => [])).find((x) => x.id === waiting);
+    if (!c || c.status === 'pendiente') return;
+    waiting = null;
+    if (c.status === 'aplicado') {
+      status.innerHTML = `<div class="banner ok">${icon('check')}<span>La caja registró la venta de ${fmtMoney(total())} (${esc(pay)}).</span></div>`;
+      cart = [];
+      void load();
+    } else {
+      status.innerHTML = `<div class="banner bad">${icon('triangle-alert')}<span>La caja no registró la venta: ${esc(c.result ?? c.status)}. El ticket sigue aquí.</span></div>`;
+    }
+    void PILL;
+    drawCart();
+    paintIcons();
+  };
+  ctx.onChange((t) => { if (t === 'pos_commands') void check(); });
+  ctx.every(5000, () => void check());
+
+  go.onclick = async () => {
+    if (!cart.length || waiting) return;
+    const ok = await askConfirm(`¿Cobrar ${fmtMoney(total())} en ${pay}?\n${cart.map((l) => `${fmtQty(l.qty)} × ${l.p.name ?? l.p.internal_id}`).join('\n')}`, 'Cobrar');
+    if (!ok) return;
+    go.disabled = true;
+    try {
+      waiting = await createSale(ctx.business.id, cart.map((l) => ({ sku: l.p.internal_id, qty: l.qty })), pay);
+      status.innerHTML = `<div class="banner wait">${icon('history')}<span>Esperando a la caja… La registra en su siguiente revisión si está encendida y con internet.</span></div>`;
+      paintIcons();
+    } catch (e) {
+      toast((e as Error).message);
+      go.disabled = false;
+    }
+  };
+
+  await load();
+  drawCart();
+  q.focus();
+}

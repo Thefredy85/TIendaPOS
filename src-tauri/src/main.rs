@@ -1896,6 +1896,14 @@ fn record_product_edit(conn: &Connection, old: &Value, new: &Value, user_label: 
 fn op_checkout(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
     let user = current_user(true, conn, sessions, token)?.unwrap();
     assert_role(&user, &["admin", "encargado", "cajero"])?;
+    // venta hecha en el celular (caja por Wi-Fi): queda marcada para verla en la nube
+    let terminal = if clean_text(payload.get("terminal")) == "Celular" { "Celular" } else { "" };
+    checkout_core(conn, &display_or_username(&user), payload, terminal)
+}
+
+// La venta en si: la usan la caja (op_checkout) y las ventas pedidas desde el panel
+// (apply_sale_create). Mismas reglas para las dos: caja abierta y sin vender lo que no hay.
+fn checkout_core(conn: &Connection, seller: &str, payload: &Value, terminal: &str) -> Result<Value, String> {
     let cash_state = get_item(conn, "cash_state", "current").unwrap_or_else(|| json!({"isOpen": false}));
     if !cash_state.get("isOpen").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Err("Debes abrir la caja antes de la primera venta. Indica el fondo inicial para comenzar.".into());
@@ -1961,8 +1969,16 @@ fn op_checkout(conn: &Connection, sessions: &mut HashMap<String, Session>, token
         "id": id, "timestamp": timestamp, "itemsJson": items_json, "subtotal": subtotal,
         "discount": discount, "total": total, "paymentMethod": payment_method,
         "paymentBreakdown": Value::Object(payment_breakdown),
-        "user": display_or_username(&user), "notes": "", "profit": profit
+        "user": seller.to_string(), "notes": "", "profit": profit
     });
+    let mut sale = sale;
+    if terminal == "Celular" {
+        sale["terminal"] = json!("Celular");
+        sale["notes"] = json!("Venta desde celular");
+    } else if terminal == "Panel" {
+        sale["terminal"] = json!("Panel");
+        sale["notes"] = json!("Venta desde el panel");
+    }
     // Descuento: con la existencia del momento de cada producto. Desde v0.2.18 NO se
     // vende lo que no hay (el dueño lo pidio: el inventario nunca queda en negativo);
     // si un producto no alcanza se rechaza el ticket completo y no se toca nada.
@@ -1987,7 +2003,7 @@ fn op_checkout(conn: &Connection, sessions: &mut HashMap<String, Session>, token
                 "productName": clean_text(product.get("name")),
                 "quantity": -qty, "stockBefore": before, "stockAfter": after,
                 "unitCost": cost, "totalCost": -cost * qty,
-                "reason": "Venta POS", "reference": id, "user": display_or_username(&user), "notes": ""
+                "reason": "Venta POS", "reference": id, "user": seller.to_string(), "notes": ""
             });
             create_item(conn, "moves", &mov_id, &mov)?;
         }
@@ -2114,6 +2130,8 @@ fn dispatch(op: &str, payload: &Value, token: &str, conn: &Connection, sessions:
         "inventory_diagnostics" => op_inventory_diagnostics(conn, sessions, token, payload),
         "open_cash_register" => op_open_cash_register(conn, sessions, token, payload),
         "cash_cut" => op_cash_cut(conn, sessions, token, payload),
+        "lan_status" => op_lan_status(conn, sessions, token),
+        "lan_set" => op_lan_set(conn, sessions, token, payload),
         _ => Ok(json!({"ok": false, "error": "Operacion no reconocida"})),
     }
 }
@@ -2818,6 +2836,38 @@ fn apply_catalog_save(conn: &Connection, cmd_id: &str, payload: &Value) -> Resul
     Ok(true)
 }
 
+// Venta pedida desde el panel web. La caja pone los precios y revisa caja abierta y
+// existencia igual que en una venta normal. El folio lleva el id de la orden: si la
+// orden llega dos veces, la venta no se cobra ni se descuenta doble.
+fn apply_sale_create(conn: &Connection, cmd_id: &str, payload: &Value) -> Result<bool, String> {
+    if cmd_id.is_empty() { return Err("La orden no trae identificador".into()); }
+    let id = format!("SALE-PANEL-{}", cmd_id);
+    if get_item(conn, "sales", &id).is_some() { return Ok(false); }
+    let pm = clean_text(payload.get("paymentMethod"));
+    if !["Efectivo", "Tarjeta", "Transferencia"].contains(&pm.as_str()) {
+        return Err(format!("Forma de pago no permitida: {}", pm));
+    }
+    let mut items: Vec<Value> = vec![];
+    for line in payload.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        let sku = clean_text(line.get("sku"));
+        let qty = line.get("qty").and_then(|v| v.as_f64()).filter(|n| n.is_finite() && *n > 0.0 && *n <= 10000.0)
+            .ok_or("Hay una cantidad que no es válida")?;
+        let product = get_item(conn, "products", &sku).ok_or("Un producto del ticket ya no existe en la caja")?;
+        if product.get("active").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(format!("\"{}\" está desactivado en la caja", clean_text(product.get("name"))));
+        }
+        items.push(json!({
+            "sku": sku, "barcode": clean_text(product.get("barcode")), "qty": qty,
+            "name": clean_text(product.get("name")), "presentation": clean_text(product.get("presentation")),
+            "price": num_of(product.get("price")), "cost": num_of(product.get("cost"))
+        }));
+    }
+    if items.is_empty() { return Err("Ticket vacio".into()); }
+    let sale_payload = json!({"id": id, "items": items, "paymentMethod": pm});
+    checkout_core(conn, &panel_user(payload), &sale_payload, "Panel")?;
+    Ok(true)
+}
+
 // Aplica una orden y dice como le fue: ("aplicado" | "rechazado", motivo)
 fn apply_command(conn: &Connection, cmd: &Value) -> (&'static str, String) {
     let payload = cmd.get("payload").cloned().unwrap_or_else(|| json!({}));
@@ -2831,6 +2881,7 @@ fn apply_command(conn: &Connection, cmd: &Value) -> (&'static str, String) {
         "catalog_save" => all_or_nothing(conn, || { changed = apply_catalog_save(conn, &cmd_id, &payload)?; Ok(()) }),
         "user_save" => all_or_nothing(conn, || { changed = apply_user_save(conn, &cmd_id, &payload)?; Ok(()) }),
         "role_permissions" => all_or_nothing(conn, || { changed = apply_role_permissions(conn, &payload)?; Ok(()) }),
+        "sale_create" => all_or_nothing(conn, || { changed = apply_sale_create(conn, &cmd_id, &payload)?; Ok(()) }),
         other => Err(format!("Esta versión de la app no conoce la orden \"{}\"", other)),
     }.map(|_| changed);
     match outcome {
@@ -3066,6 +3117,309 @@ fn sync_to_cloud(db: tauri::State<DbConn>) -> Value {
     }
 }
 
+// ---------- caja en el celular por Wi-Fi (prueba) ----------
+// Con el interruptor encendido (solo administrador), la app abre un servidor dentro de la
+// red de la tienda. El celular abre http://IP-DE-LA-PC:8787, se enlaza una vez con el
+// codigo de 6 digitos que muestra la PC y entra con su PIN. Usa la MISMA base y las
+// mismas reglas (dispatch): no hay otra copia de productos ni de existencias. Desde el
+// celular solo se vende y se consulta; lo demas se hace en la PC. La nube sigue
+// recibiendo todo desde la PC, igual que siempre.
+const LAN_PORT: u16 = 8787;
+const LAN_INDEX: &str = include_str!("../../src/index.html");
+const LAN_LUCIDE: &str = include_str!("../../src/vendor/lucide-1.62.0.min.js");
+const LAN_ALLOWED_OPS: [&str; 8] = ["bootstrap", "login", "logout", "data", "checkout", "remote_sync", "license_status", "history"];
+const LAN_MAX_BODY: usize = 2 * 1024 * 1024;
+
+struct LanGuard { fails: u32, locked_until: i64 }
+static LAN_GUARD: Mutex<LanGuard> = Mutex::new(LanGuard { fails: 0, locked_until: 0 });
+static LAN_ERROR: Mutex<String> = Mutex::new(String::new());
+static LAN_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+// Azar para el codigo y el enlace: RandomState trae llaves del sistema operativo.
+fn strong_random_hex() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = random_text();
+    for _ in 0..4 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write(seed.as_bytes());
+        seed.push_str(&format!("{:x}", h.finish()));
+    }
+    sha256_hex(&seed)
+}
+
+fn lan_new_code() -> String {
+    let hex = strong_random_hex();
+    let n = u64::from_str_radix(&hex[..15], 16).unwrap_or(0) % 1_000_000;
+    format!("{:06}", n)
+}
+
+fn lan_cfg(conn: &Connection) -> Value {
+    get_item(conn, "lan", "config").unwrap_or_else(|| json!({}))
+}
+
+fn lan_enabled(conn: &Connection) -> bool {
+    truthy_opt(lan_cfg(conn).get("enabled"))
+}
+
+fn lan_device_count(conn: &Connection) -> usize {
+    lan_cfg(conn).get("devices").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)
+}
+
+// Direccion de esta PC en la red (no manda nada: solo pregunta la ruta).
+fn lan_local_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.255.255:9").or_else(|_| sock.connect("8.8.8.8:80")).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() { None } else { Some(ip.to_string()) }
+}
+
+fn lan_status_value(conn: &Connection) -> Value {
+    let cfg = lan_cfg(conn);
+    let enabled = truthy_opt(cfg.get("enabled"));
+    let ip = lan_local_ip();
+    let url = ip.as_ref().map(|i| format!("http://{}:{}", i, LAN_PORT)).unwrap_or_default();
+    json!({
+        "ok": true, "enabled": enabled, "port": LAN_PORT, "url": url,
+        "code": if enabled { cfg.get("code").cloned().unwrap_or(json!("")) } else { json!("") },
+        "devices": lan_device_count(conn),
+        "listening": LAN_LISTENING.load(Ordering::SeqCst),
+        "error": LAN_ERROR.lock().map(|e| e.clone()).unwrap_or_default()
+    })
+}
+
+fn op_lan_status(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str) -> Result<Value, String> {
+    let user = current_user(true, conn, sessions, token)?.unwrap();
+    assert_role(&user, &["admin"])?;
+    Ok(lan_status_value(conn))
+}
+
+// enabled: prende o apaga. newCode: codigo nuevo y se desenlazan los celulares.
+fn op_lan_set(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
+    let user = current_user(true, conn, sessions, token)?.unwrap();
+    assert_role(&user, &["admin"])?;
+    let mut cfg = lan_cfg(conn);
+    if !cfg.is_object() { cfg = json!({}); }
+    if let Some(e) = payload.get("enabled").and_then(|v| v.as_bool()) {
+        cfg["enabled"] = json!(e);
+    }
+    let missing_code = clean_text(cfg.get("code")).is_empty();
+    if truthy_opt(payload.get("newCode")) || missing_code {
+        cfg["code"] = json!(lan_new_code());
+        cfg["devices"] = json!([]);
+    }
+    cfg["changedBy"] = json!(display_or_username(&user));
+    cfg["changedAt"] = json!(now_iso());
+    create_item(conn, "lan", "config", &cfg)?;
+    if let Ok(mut g) = LAN_GUARD.lock() { g.fails = 0; g.locked_until = 0; }
+    Ok(lan_status_value(conn))
+}
+
+// Enlace con el codigo. 5 intentos malos bloquean 5 minutos.
+fn lan_pair(conn: &Connection, body: &Value) -> (u16, Value) {
+    let now = now_millis();
+    if let Ok(g) = LAN_GUARD.lock() {
+        if g.locked_until > now {
+            return (429, json!({"ok": false, "error": "Demasiados intentos. Espera 5 minutos."}));
+        }
+    }
+    let cfg = lan_cfg(conn);
+    if !truthy_opt(cfg.get("enabled")) {
+        return (403, json!({"ok": false, "error": "La caja en el celular está apagada en la PC."}));
+    }
+    let code: String = clean_text(body.get("code")).chars().filter(|c| c.is_ascii_digit()).collect();
+    let expected = clean_text(cfg.get("code"));
+    if expected.is_empty() || code != expected {
+        if let Ok(mut g) = LAN_GUARD.lock() {
+            g.fails += 1;
+            if g.fails >= 5 { g.fails = 0; g.locked_until = now + 5 * 60 * 1000; }
+        }
+        return (401, json!({"ok": false, "error": "Código incorrecto"}));
+    }
+    if let Ok(mut g) = LAN_GUARD.lock() { g.fails = 0; }
+    let token = strong_random_hex();
+    let name: String = clean_text(body.get("name")).chars().take(40).collect();
+    let mut cfg = cfg;
+    let mut devices = cfg.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    devices.push(json!({"hash": sha256_hex(&token), "name": if name.is_empty() { "Celular".to_string() } else { name }, "pairedAt": now_iso()}));
+    if devices.len() > 10 { let cut = devices.len() - 10; devices.drain(0..cut); }
+    cfg["devices"] = json!(devices);
+    if create_item(conn, "lan", "config", &cfg).is_err() {
+        return (500, json!({"ok": false, "error": "No se pudo guardar el enlace"}));
+    }
+    (200, json!({"ok": true, "token": token}))
+}
+
+fn lan_device_ok(conn: &Connection, token: &str) -> bool {
+    if token.len() < 32 { return false; }
+    let cfg = lan_cfg(conn);
+    if !truthy_opt(cfg.get("enabled")) { return false; }
+    let h = sha256_hex(token);
+    cfg.get("devices").and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|d| clean_text(d.get("hash")) == h)).unwrap_or(false)
+}
+
+// Lo que pide el celular, ya enlazado. Solo vender y consultar.
+fn lan_call(conn: &Connection, sessions: &mut HashMap<String, Session>, body: &Value) -> Value {
+    let op = clean_text(body.get("op"));
+    if !LAN_ALLOWED_OPS.contains(&op.as_str()) {
+        return json!({"ok": false, "error": "Desde el celular solo se vende y se consulta. Esto se hace en la PC."});
+    }
+    let token = clean_text(body.get("sessionToken"));
+    let mut payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
+    if !payload.is_object() { payload = json!({}); }
+    if op == "checkout" { payload["terminal"] = json!("Celular"); }
+    match dispatch(&op, &payload, &token, conn, sessions) {
+        Ok(v) => v,
+        Err(msg) => json!({"ok": false, "error": msg}),
+    }
+}
+
+struct HttpReq { method: String, path: String, headers: HashMap<String, String>, body: Vec<u8> }
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<HttpReq> {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let (header_end, content_len) = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 { return None; }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+            let cl = head.lines().find_map(|l| {
+                let low = l.to_ascii_lowercase();
+                low.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))
+            }).unwrap_or(0);
+            break (pos + 4, cl);
+        }
+        if buf.len() > 64 * 1024 { return None; }
+    };
+    if content_len > LAN_MAX_BODY { return None; }
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 { return None; }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let first = lines.next()?.to_string();
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.split('?').next().unwrap_or("/").to_string();
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') { headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string()); }
+    }
+    let body = buf[header_end..header_end + content_len].to_vec();
+    Some(HttpReq { method, path, headers, body })
+}
+
+fn http_reply(stream: &mut std::net::TcpStream, status: u16, ctype: &str, body: &[u8]) {
+    use std::io::Write;
+    let reason = match status { 200 => "OK", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 429 => "Too Many Requests", _ => "Error" };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        status, reason, ctype, body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+// Atiende una peticion. db y sessions son las mismas de la app (se pasan como cierres
+// para poder probarlo sin Tauri).
+fn lan_route(req: &HttpReq, with_conn: &dyn Fn(&mut dyn FnMut(&Connection, &mut HashMap<String, Session>) -> (u16, Value)) -> Option<(u16, Value)>) -> (u16, &'static str, Vec<u8>) {
+    let json_out = |r: Option<(u16, Value)>| -> (u16, &'static str, Vec<u8>) {
+        let (s, v) = r.unwrap_or((500, json!({"ok": false, "error": "Error de base de datos local"})));
+        (s, "application/json; charset=utf-8", v.to_string().into_bytes())
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", LAN_INDEX.as_bytes().to_vec()),
+        ("GET", "/vendor/lucide-1.62.0.min.js") => (200, "application/javascript; charset=utf-8", LAN_LUCIDE.as_bytes().to_vec()),
+        ("POST", "/api/pair") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            json_out(with_conn(&mut |conn, _s| lan_pair(conn, &body)))
+        }
+        ("POST", "/api/call") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let dev = req.headers.get("x-tp-lan").cloned().unwrap_or_default();
+            json_out(with_conn(&mut |conn, sessions| {
+                if !lan_device_ok(conn, &dev) {
+                    return (401, json!({"ok": false, "error": "PAIR"}));
+                }
+                (200, lan_call(conn, sessions, &body))
+            }))
+        }
+        ("GET", _) => (404, "text/plain; charset=utf-8", b"No encontrado".to_vec()),
+        _ => (405, "text/plain; charset=utf-8", b"Metodo no permitido".to_vec()),
+    }
+}
+
+fn lan_handle(app: &tauri::AppHandle, mut stream: std::net::TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let req = match read_http_request(&mut stream) { Some(r) => r, None => return };
+    let with_conn = |f: &mut dyn FnMut(&Connection, &mut HashMap<String, Session>) -> (u16, Value)| -> Option<(u16, Value)> {
+        let db = app.state::<DbConn>();
+        let sessions = app.state::<SessionStore>();
+        let conn = db.0.lock().ok()?;
+        let mut sess = sessions.0.lock().ok()?;
+        Some(f(&conn, &mut sess))
+    };
+    let (status, ctype, body) = lan_route(&req, &with_conn);
+    http_reply(&mut stream, status, ctype, &body);
+}
+
+fn lan_set_error(msg: &str) {
+    if let Ok(mut e) = LAN_ERROR.lock() { *e = msg.to_string(); }
+}
+
+// Hilo de fondo: abre el servidor cuando el interruptor esta encendido y lo cierra
+// cuando se apaga. Nunca toca la venta de la PC.
+fn lan_worker(app: tauri::AppHandle) {
+    loop {
+        if !with_db(&app, lan_enabled).unwrap_or(false) {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        let listener = match std::net::TcpListener::bind(("0.0.0.0", LAN_PORT)) {
+            Ok(l) => l,
+            Err(e) => {
+                lan_set_error(&format!("No se pudo abrir el puerto {}: {}", LAN_PORT, e));
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        if listener.set_nonblocking(true).is_err() { std::thread::sleep(Duration::from_secs(5)); continue; }
+        lan_set_error("");
+        LAN_LISTENING.store(true, Ordering::SeqCst);
+        let mut last_check = now_millis();
+        loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let app2 = app.clone();
+                    std::thread::spawn(move || lan_handle(&app2, stream));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(120)),
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+            if now_millis() - last_check > 2000 {
+                last_check = now_millis();
+                if !with_db(&app, lan_enabled).unwrap_or(false) { break; }
+            }
+        }
+        LAN_LISTENING.store(false, Ordering::SeqCst);
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -3083,6 +3437,9 @@ fn main() {
             // envio a la nube en segundo plano (nunca bloquea la venta)
             let cloud_handle = handle.clone();
             std::thread::spawn(move || cloud_worker(cloud_handle));
+            // caja en el celular por Wi-Fi: solo escucha si el administrador la prende
+            let lan_handle_app = handle.clone();
+            std::thread::spawn(move || lan_worker(lan_handle_app));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![backend_call, check_license, check_for_update, download_and_launch_update, sync_to_cloud, exit_app])
@@ -3113,6 +3470,112 @@ mod tests {
     }
     fn count(conn: &Connection) -> usize { list_items(conn, "products").len() }
     fn stock_of(conn: &Connection, sku: &str) -> f64 { num_of(get_item(conn, "products", sku).unwrap().get("stock")) }
+
+
+    // ---------- caja en el celular por Wi-Fi ----------
+    fn lan_req(method: &str, path: &str, dev: &str, body: Value) -> HttpReq {
+        let mut headers = HashMap::new();
+        if !dev.is_empty() { headers.insert("x-tp-lan".to_string(), dev.to_string()); }
+        HttpReq { method: method.into(), path: path.into(), headers, body: body.to_string().into_bytes() }
+    }
+    fn lan_send(conn: &Connection, sessions: &mut HashMap<String, Session>, req: &HttpReq) -> (u16, Value) {
+        let cell = std::cell::RefCell::new(sessions);
+        let with_conn = |f: &mut dyn FnMut(&Connection, &mut HashMap<String, Session>) -> (u16, Value)| -> Option<(u16, Value)> {
+            let mut s = cell.borrow_mut();
+            Some(f(conn, &mut s))
+        };
+        let (status, _ct, body) = lan_route(req, &with_conn);
+        (status, serde_json::from_slice(&body).unwrap_or(json!({})))
+    }
+
+    #[test]
+    fn caja_celular_por_wifi() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "BEB-0001", "7501000000011", "Agua 600", 12.0, 10.0);
+        dispatch("open_cash_register", &json!({"openingAmount":0}), &t, &conn, &mut s).unwrap();
+        if let Ok(mut g) = LAN_GUARD.lock() { g.fails = 0; g.locked_until = 0; }
+
+        // apagada: no enlaza ni deja vender
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/pair", "", json!({"code":"000000"})));
+        assert_eq!(st, 403);
+        // la pagina se sirve sin enlace (no trae datos)
+        let (st, _ct, body) = lan_route(&lan_req("GET", "/", "", json!({})), &|_f| None);
+        assert_eq!(st, 200);
+        assert!(String::from_utf8_lossy(&body).contains("backend_call"));
+
+        // solo el administrador la prende
+        dispatch("save_user", &json!({"username":"5555","password":"5555","displayName":"Caja","role":"cajero","active":true}), &t, &conn, &mut s).ok();
+        let r = dispatch("login", &json!({"code":"5555"}), "", &conn, &mut s).unwrap();
+        let ct = r["sessionToken"].as_str().expect("el cajero de prueba entra").to_string();
+        assert!(dispatch("lan_set", &json!({"enabled":true}), &ct, &conn, &mut s).is_err());
+        assert!(dispatch("lan_status", &json!({}), &ct, &conn, &mut s).is_err());
+        let st_on = dispatch("lan_set", &json!({"enabled":true}), &t, &conn, &mut s).unwrap();
+        let code = st_on["code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 6);
+        // el codigo nunca viaja a la nube
+        assert!(!SYNC_STORES.contains(&"lan"));
+
+        // codigo malo
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/pair", "", json!({"code":"x"})));
+        assert_eq!(st, 401);
+        // codigo bueno
+        let (st, r) = lan_send(&conn, &mut s, &lan_req("POST", "/api/pair", "", json!({"code": code, "name":"Mi celular"})));
+        assert_eq!(st, 200, "{}", r);
+        let dev = r["token"].as_str().unwrap().to_string();
+        assert_eq!(dispatch("lan_status", &json!({}), &t, &conn, &mut s).unwrap()["devices"], json!(1));
+
+        // sin enlace no responde datos
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", "", json!({"op":"data"})));
+        assert_eq!(st, 401);
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", "f".repeat(64).as_str(), json!({"op":"data"})));
+        assert_eq!(st, 401);
+
+        // entra con su PIN y vende en la misma base
+        let (st, r) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", &dev, json!({"op":"login","payload":{"code":"1234"}})));
+        assert_eq!(st, 200);
+        let ptoken = r["sessionToken"].as_str().unwrap().to_string();
+        let (_, r) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", &dev, json!({"op":"checkout","sessionToken":ptoken,"payload":{"clientId":"CEL-1","items":[{"sku":"BEB-0001","qty":2}],"payments":{"Efectivo":24.0},"terminal":"Otra"}})));
+        assert_eq!(r["ok"], json!(true), "{}", r);
+        let sale = get_item(&conn, "sales", "CEL-1").unwrap();
+        assert_eq!(sale["terminal"], json!("Celular"));
+        assert_eq!(sale["notes"], json!("Venta desde celular"));
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        // la venta queda en la cola de la nube como cualquier otra
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE store='sales' AND id='CEL-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // mismas reglas: no vende lo que no hay
+        let (_, r) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", &dev, json!({"op":"checkout","sessionToken":ptoken,"payload":{"clientId":"CEL-2","items":[{"sku":"BEB-0001","qty":50}],"payments":{"Efectivo":600.0}}})));
+        assert_eq!(r["ok"], json!(false));
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        // lo que no es vender se hace en la PC
+        for op in ["save_product", "delete_product", "movement", "cash_cut", "lan_set", "lan_status", "save_settings", "setup_admin", "cancel_sale"] {
+            let (_, r) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", &dev, json!({"op":op,"sessionToken":ptoken,"payload":{"enabled":true}})));
+            assert_eq!(r["ok"], json!(false), "{} no debe pasar", op);
+        }
+        assert!(lan_enabled(&conn));
+        // venta en la PC: sin marca de celular
+        dispatch("checkout", &json!({"clientId":"PC-1","items":[{"sku":"BEB-0001","qty":1}],"payments":{"Efectivo":12.0}}), &t, &conn, &mut s).unwrap();
+        assert!(get_item(&conn, "sales", "PC-1").unwrap().get("terminal").is_none());
+
+        // codigo nuevo: el celular enlazado queda fuera
+        dispatch("lan_set", &json!({"newCode":true}), &t, &conn, &mut s).unwrap();
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/call", &dev, json!({"op":"data","sessionToken":ptoken})));
+        assert_eq!(st, 401);
+        // apagada: tampoco
+        dispatch("lan_set", &json!({"enabled":false}), &t, &conn, &mut s).unwrap();
+        assert_eq!(dispatch("lan_status", &json!({}), &t, &conn, &mut s).unwrap()["code"], json!(""));
+
+        // 5 intentos malos bloquean
+        dispatch("lan_set", &json!({"enabled":true}), &t, &conn, &mut s).unwrap();
+        for _ in 0..5 { lan_send(&conn, &mut s, &lan_req("POST", "/api/pair", "", json!({"code":"999999x"}))); }
+        let good = dispatch("lan_status", &json!({}), &t, &conn, &mut s).unwrap()["code"].as_str().unwrap().to_string();
+        let (st, _) = lan_send(&conn, &mut s, &lan_req("POST", "/api/pair", "", json!({"code": good})));
+        assert_eq!(st, 429);
+        if let Ok(mut g) = LAN_GUARD.lock() { g.fails = 0; g.locked_until = 0; }
+        // rutas desconocidas
+        assert_eq!(lan_route(&lan_req("GET", "/../secreto", "", json!({})), &|_f| None).0, 404);
+        assert_eq!(lan_route(&lan_req("DELETE", "/api/call", "", json!({})), &|_f| None).0, 405);
+    }
 
     // ---------- ordenes del panel (Fase 4) ----------
     fn orden(sku: &str, before: Value, after: Value) -> Value {
@@ -3188,6 +3651,60 @@ mod tests {
         assert!(apply_command(&conn, &orden("BEB-0001", json!({"category": "Bebidas"}), json!({"category": "Inventada"}))).1.contains("no existe"));
         assert_eq!(apply_command(&conn, &orden("BEB-0001", json!({"category": "Bebidas"}), json!({"category": "Botanas"}))).0, "aplicado");
         assert_eq!(apply_command(&conn, &json!({"type": "algo_nuevo", "payload": {}})).0, "rechazado");
+    }
+
+    fn venta_panel(id: &str, items: Value, pm: &str) -> Value {
+        json!({"id": id, "type": "sale_create", "payload": {"items": items, "paymentMethod": pm, "by": "dueno@correo.com"}})
+    }
+
+    #[test]
+    fn venta_desde_el_panel_con_las_reglas_de_la_caja() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "BEB-0001", "111", "Agua", 12.5, 10.0);
+        put(&conn, "BEB-0002", "222", "Refresco", 20.0, 1.0);
+        // caja cerrada: se rechaza y no toca nada
+        let (st, why) = apply_command(&conn, &venta_panel("v1", json!([{"sku":"BEB-0001","qty":2}]), "Efectivo"));
+        assert_eq!(st, "rechazado");
+        assert!(why.contains("abrir la caja"), "{}", why);
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        dispatch("open_cash_register", &json!({"openingAmount":0}), &t, &conn, &mut s).unwrap();
+        // venta normal: precio de la caja (aunque el panel mande otro), descuenta y queda marcada
+        let cola = outbox_count(&conn);
+        let seq = cloud_state(&conn)["remoteSeq"].as_i64().unwrap_or(0);
+        let (st, why) = apply_command(&conn, &venta_panel("v2", json!([{"sku":"BEB-0001","qty":2,"price":0.01}]), "Tarjeta"));
+        assert_eq!((st, why.as_str()), ("aplicado", ""));
+        let sale = get_item(&conn, "sales", "SALE-PANEL-v2").expect("la venta existe");
+        assert_eq!(num_of(sale.get("total")), 25.0);
+        assert_eq!(clean_text(sale.get("paymentMethod")), "Tarjeta");
+        assert_eq!(clean_text(sale.get("terminal")), "Panel");
+        assert_eq!(clean_text(sale.get("notes")), "Venta desde el panel");
+        assert_eq!(clean_text(sale.get("user")), "Panel: dueno@correo.com");
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        assert!(outbox_count(&conn) > cola, "la venta debe subir a la nube");
+        assert_eq!(cloud_state(&conn)["remoteSeq"].as_i64().unwrap_or(0), seq + 1, "la pantalla de la caja se entera");
+        let movs: Vec<Value> = list_items(&conn, "moves").into_iter().filter(|m| clean_text(m.get("reference")) == "SALE-PANEL-v2").collect();
+        assert_eq!(movs.len(), 1);
+        assert_eq!(clean_text(movs[0].get("user")), "Panel: dueno@correo.com");
+        // la misma orden otra vez: no cobra ni descuenta doble
+        assert_eq!(apply_command(&conn, &venta_panel("v2", json!([{"sku":"BEB-0001","qty":2}]), "Tarjeta")).0, "aplicado");
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        // no alcanza uno: se rechaza el ticket completo
+        let (st, _) = apply_command(&conn, &venta_panel("v3", json!([{"sku":"BEB-0001","qty":1},{"sku":"BEB-0002","qty":5}]), "Efectivo"));
+        assert_eq!(st, "rechazado");
+        assert!(get_item(&conn, "sales", "SALE-PANEL-v3").is_none());
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        assert_eq!(stock_of(&conn, "BEB-0002"), 1.0);
+        // datos malos
+        assert!(apply_command(&conn, &venta_panel("v4", json!([{"sku":"BEB-0001","qty":1}]), "Vales")).1.contains("Forma de pago"));
+        assert_eq!(apply_command(&conn, &venta_panel("v5", json!([{"sku":"BEB-0001","qty":-1}]), "Efectivo")).0, "rechazado");
+        assert_eq!(apply_command(&conn, &venta_panel("v6", json!([{"sku":"NO-EXISTE","qty":1}]), "Efectivo")).0, "rechazado");
+        assert_eq!(apply_command(&conn, &venta_panel("v7", json!([]), "Efectivo")).0, "rechazado");
+        patch_item(&conn, "products", "BEB-0002", &json!({"active": false})).unwrap();
+        assert!(apply_command(&conn, &venta_panel("v8", json!([{"sku":"BEB-0002","qty":1}]), "Efectivo")).1.contains("desactivado"));
+        // una venta normal de la caja sigue igual
+        let r = dispatch("checkout", &json!({"items":[{"sku":"BEB-0001","qty":1}],"paymentMethod":"Efectivo","terminal":"Panel"}), &t, &conn, &mut s).unwrap();
+        assert!(r["sale"].get("terminal").is_none(), "la caja no puede hacerse pasar por el panel");
+        assert_eq!(stock_of(&conn, "BEB-0001"), 7.0);
     }
 
     fn mov(id: &str, sku: &str, mtype: &str, qty: f64) -> Value {
@@ -4340,6 +4857,44 @@ mod tests {
 
     // Servidor local que permite a la prueba de pantalla (tests/ui-smoke.mjs) usar la
     // logica REAL del programa. Solo se arranca a mano: `cargo test ui_bridge -- --ignored`.
+    // Servidor de la caja por Wi-Fi para la prueba de pantalla (tests/ui-smoke.mjs, caso 18).
+    // Usa la misma ruta (lan_route) que la app, con una base en memoria. Codigo fijo 246810.
+    #[test]
+    #[ignore]
+    fn lan_bridge() {
+        let port = std::env::var("TEST_LAN_PORT").unwrap_or_else(|_| "8766".into());
+        let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
+        let (conn, sessions, t) = fresh();
+        let mut sessions = sessions;
+        put(&conn, "BEB-0001", "111", "Agua", 12.5, 10.0);
+        dispatch("open_cash_register", &json!({"openingAmount":100}), &t, &conn, &mut sessions).unwrap();
+        dispatch("lan_set", &json!({"enabled":true}), &t, &conn, &mut sessions).unwrap();
+        let mut cfg = lan_cfg(&conn);
+        cfg["code"] = json!("246810");
+        create_item(&conn, "lan", "config", &cfg).unwrap();
+        let cell = std::cell::RefCell::new(sessions);
+        for stream in listener.incoming() {
+            let mut stream = match stream { Ok(s) => s, Err(_) => continue };
+            let req = match read_http_request(&mut stream) { Some(r) => r, None => continue };
+            if req.path == "/__test/item" {
+                let b: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+                let item = get_item(&conn, &clean_text(b.get("store")), &clean_text(b.get("id"))).unwrap_or(json!(null));
+                http_reply(&mut stream, 200, "application/json", item.to_string().as_bytes());
+                continue;
+            }
+            if req.path == "/__test/sales" {
+                http_reply(&mut stream, 200, "application/json", json!(list_items(&conn, "sales")).to_string().as_bytes());
+                continue;
+            }
+            let with_conn = |f: &mut dyn FnMut(&Connection, &mut HashMap<String, Session>) -> (u16, Value)| -> Option<(u16, Value)> {
+                let mut s = cell.borrow_mut();
+                Some(f(&conn, &mut s))
+            };
+            let (st, ct, body) = lan_route(&req, &with_conn);
+            http_reply(&mut stream, st, ct, &body);
+        }
+    }
+
     #[test]
     #[ignore]
     fn ui_bridge() {

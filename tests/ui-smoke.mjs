@@ -983,6 +983,59 @@ async function main() {
       JSON.stringify([await stock('COC-0001'), await stock('12'), await stock('300'), await stock('BEB-0001')]));
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+
+    // 18) caja en el celular por Wi-Fi: la misma pantalla, abierta desde el navegador del
+    // celular, habla con la PC por la red (servidor lan_route de la app, base en memoria).
+    console.log('\n18) Celular en Wi-Fi');
+    const LAN_PORT = process.env.TEST_LAN_PORT || '8766';
+    const LAN = `http://127.0.0.1:${LAN_PORT}`;
+    const lanServer = spawn('cargo', ['test', ...(process.env.CARGO_OFFLINE ? ['--offline'] : []), 'lan_bridge', '--', '--ignored', '--nocapture'], {
+      cwd: path.join(root, 'src-tauri'),
+      env: { ...process.env, TEST_LAN_PORT: LAN_PORT },
+      stdio: 'ignore',
+      shell: process.platform === 'win32',
+    });
+    try {
+      const lanGet = async (p, body = {}) => (await fetch(LAN + p, { method: 'POST', body: JSON.stringify(body) })).json();
+      for (let i = 0; i < 600; i++) {
+        try { await lanGet('/__test/sales'); break; } catch { await new Promise((r) => setTimeout(r, 500)); }
+      }
+      const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      await ctx.route((url) => !url.toString().startsWith(LAN), (route) => route.abort());
+      const p = await ctx.newPage();
+      const errs = [];
+      p.on('pageerror', (e) => errs.push(String(e)));
+      await p.goto(LAN + '/');
+      check(await p.waitForSelector('#lanPairOverlay', { timeout: 10000 }).then(() => true).catch(() => false), '18) el celular pide el código de la PC antes de todo');
+      await p.fill('#lanPairCode', '111111');
+      await p.click('#lanPairOverlay button');
+      check(await p.waitForFunction(() => (document.getElementById('lanPairMsg')?.textContent || '').includes('incorrecto'), null, { timeout: 5000 }).then(() => true).catch(() => false), '18) con un código malo no se enlaza');
+      await p.fill('#lanPairCode', '246810');
+      await p.click('#lanPairOverlay button');
+      check(await p.waitForSelector('#lanPairOverlay', { state: 'detached', timeout: 8000 }).then(() => true).catch(() => false), '18) con el código de la PC se enlaza');
+      await login(p);
+      check(await p.evaluate(() => document.body.classList.contains('lan-mode')), '18) la pantalla sabe que está en el celular');
+      await p.evaluate(() => { $('scanInput').focus(); $('scanInput').value = '111'; });
+      await p.keyboard.press('Enter');
+      await p.waitForTimeout(500);
+      check((await p.locator('#cartList .cart-row').count()) === 1, '18) escanear el código agrega el producto en el celular');
+      await pay(p);
+      await p.waitForFunction(() => !state.cart.length, null, { timeout: 8000 }).catch(() => {});
+      const sales = await lanGet('/__test/sales');
+      check(sales.length === 1 && sales[0].terminal === 'Celular' && sales[0].notes === 'Venta desde celular', '18) la venta queda en la base de la PC marcada "Celular"', JSON.stringify(sales.map((s) => [s.terminal, s.notes])));
+      const agua = await lanGet('/__test/item', { store: 'products', id: 'BEB-0001' });
+      check(agua && agua.stock === 9, '18) descuenta la existencia de la PC (Agua 10→9)', String(agua && agua.stock));
+      const r = await p.evaluate(async () => { try { await backend('save_product', { sku: 'X', name: 'X' }); return 'paso'; } catch (e) { return e.message; } });
+      check(r.includes('se hace en la PC'), '18) guardar productos desde el celular se rechaza', r);
+      await p.screenshot({ path: path.join(root, 'tests', 'celular-venta.png') }).catch(() => {});
+      await p.reload();
+      await p.waitForTimeout(1500);
+      check((await p.locator('#lanPairOverlay').count()) === 0, '18) al recargar sigue enlazado');
+      check(errs.length === 0, '18) sin errores de JavaScript', errs.join(' | '));
+      await ctx.close();
+    } finally {
+      lanServer.kill();
+    }
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();

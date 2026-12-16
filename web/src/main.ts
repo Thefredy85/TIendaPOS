@@ -18,6 +18,7 @@ import { loadAlerts, renderAlertas } from './views/alertas';
 import { renderModificados } from './views/modificados';
 import { renderRevision } from './views/revision';
 import { renderCatalogos } from './views/catalogos';
+import { renderVender } from './views/vender';
 
 export interface Ctx {
   business: Business;
@@ -35,11 +36,13 @@ export interface Ctx {
 }
 export type View = (ctx: Ctx, el: HTMLElement) => Promise<void> | void;
 
-const ROUTES: Record<string, { title: string; icon: string; view: View; superOnly?: boolean }> = {
+const ROUTES: Record<string, { title: string; icon: string; view: View; superOnly?: boolean; ownerOnly?: boolean }> = {
   // solo el dueño del sistema: todas las tiendas de un vistazo
   tiendas: { title: 'Tiendas', icon: 'layout-grid', view: renderTiendas, superOnly: true },
   inicio: { title: 'Inicio', icon: 'house', view: renderInicio },
   alertas: { title: 'Alertas', icon: 'bell', view: renderAlertas },
+  // prueba: vender desde el panel (dueño y superadmin)
+  vender: { title: 'Vender', icon: 'shopping-cart', view: renderVender, ownerOnly: true },
   ventas: { title: 'Ventas', icon: 'receipt', view: renderVentas },
   cortes: { title: 'Cortes', icon: 'calculator', view: renderCortes },
   inventario: { title: 'Inventario', icon: 'package', view: renderInventario },
@@ -53,7 +56,8 @@ const ROUTES: Record<string, { title: string; icon: string; view: View; superOnl
   // solo el dueño del sistema; dueños y gestores ven su licencia en Inicio
   licencias: { title: 'Licencias', icon: 'key-round', view: renderLicencias, superOnly: true },
 };
-const visible = (key: string) => !ROUTES[key].superOnly || ctx?.role === 'superadmin';
+const visible = (key: string) => (!ROUTES[key].superOnly || ctx?.role === 'superadmin')
+  && (!ROUTES[key].ownerOnly || ctx?.role === 'superadmin' || ctx?.role === 'owner');
 const home = () => (ctx?.role === 'superadmin' ? 'tiendas' : 'inicio');
 
 const app = document.getElementById('app')!;
