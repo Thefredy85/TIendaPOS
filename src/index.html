@@ -494,6 +494,8 @@ $('authForm').onsubmit=submitAuth;$('authExitBtn').onclick=async()=>{const ok=aw
 </script>
 <style>
 .lan-mode #openLanBtn,.lan-mode #configUpdateBtn,.lan-mode #updateBar{display:none!important}
+/* en el celular el ticket y el cobro van uno debajo del otro (en la PC no cambia) */
+.lan-mode .checkout-layout{grid-template-columns:minmax(0,1fr)}
 .lan-big{font-size:28px;font-weight:700;letter-spacing:1px;word-break:break-all}
 .lan-code{font-size:40px;font-weight:800;letter-spacing:10px}
 .lan-steps{margin:8px 0 0 18px;padding:0;line-height:1.6}
