@@ -256,3 +256,11 @@ a { color: var(--accent); }
 .layout.side-closed { grid-template-columns: minmax(0, 1fr); }
 .layout.side-closed .side { display: none; }
 @media (max-width: 760px) { .layout.side-closed .main { padding-bottom: 40px; } }
+
+/* En caja: preticket en vivo (solo lectura) */
+.live-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; align-items: start; }
+.live-head { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.live-ticket .t-row + .t-row.small { margin-bottom: 6px; }
+.live-empty { display: flex; align-items: center; gap: 8px; color: var(--muted); padding: 18px 4px; }
+.live-off .live-ticket { opacity: .65; }
+@media (max-width: 640px) { .live-grid { grid-template-columns: 1fr; } }

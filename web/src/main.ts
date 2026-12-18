@@ -19,6 +19,7 @@ import { renderModificados } from './views/modificados';
 import { renderRevision } from './views/revision';
 import { renderCatalogos } from './views/catalogos';
 import { renderVender } from './views/vender';
+import { renderEnCaja } from './views/encaja';
 
 export interface Ctx {
   business: Business;
@@ -43,6 +44,8 @@ const ROUTES: Record<string, { title: string; icon: string; view: View; superOnl
   alertas: { title: 'Alertas', icon: 'bell', view: renderAlertas },
   // prueba: vender desde el panel (dueño y superadmin)
   vender: { title: 'Vender', icon: 'shopping-cart', view: renderVender, ownerOnly: true },
+  // prueba: ver en vivo el preticket de la caja (solo lectura)
+  'en-caja': { title: 'En caja', icon: 'eye', view: renderEnCaja },
   ventas: { title: 'Ventas', icon: 'receipt', view: renderVentas },
   cortes: { title: 'Cortes', icon: 'calculator', view: renderCortes },
   inventario: { title: 'Inventario', icon: 'package', view: renderInventario },

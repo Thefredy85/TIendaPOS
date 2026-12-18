@@ -3083,6 +3083,145 @@ fn cloud_worker(app: tauri::AppHandle) {
     }
 }
 
+// ---------- preticket: el ticket en curso, para verlo desde el panel web ----------
+//
+// Solo lectura para el panel. La pantalla manda una copia del ticket que se está armando
+// cada vez que cambia y este hilo la sube con la RPC pos_preticket_push. NO usa la base
+// local ni la cola (outbox): no toca ventas, productos, existencias ni movimientos. Se
+// guarda solo la última copia; si no hay internet se reemplaza por la siguiente.
+
+const PRETICKET_MAX_LINES: usize = 200;
+const PRETICKET_MAX_BYTES: usize = 256 * 1024;
+
+struct PreticketState {
+    latest: Value,
+    version: u64,
+    sent: u64,
+}
+
+static PRETICKET: OnceLock<(Mutex<PreticketState>, Condvar)> = OnceLock::new();
+
+fn preticket_cell() -> &'static (Mutex<PreticketState>, Condvar) {
+    PRETICKET.get_or_init(|| (Mutex::new(PreticketState { latest: Value::Null, version: 0, sent: 0 }), Condvar::new()))
+}
+
+fn short_text(v: Option<&Value>, max: usize) -> String {
+    clean_text(v).chars().take(max).collect()
+}
+
+// Solo pasan los campos que el panel muestra (sin costo). El total se calcula aquí.
+fn preticket_clean(t: &Value) -> Value {
+    let items: Vec<Value> = t
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|l| l.is_object())
+                .take(PRETICKET_MAX_LINES)
+                .map(|l| {
+                    json!({
+                        "sku": short_text(l.get("sku"), 80),
+                        "barcode": short_text(l.get("barcode"), 40),
+                        "name": short_text(l.get("name"), 120),
+                        "presentation": short_text(l.get("presentation"), 60),
+                        "qty": num_of(l.get("qty")).max(0.0),
+                        "price": num_of(l.get("price")).max(0.0)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total: f64 = items.iter().map(|l| num_of(l.get("qty")) * num_of(l.get("price"))).sum();
+    let held = t.get("heldCount").and_then(|v| v.as_u64()).unwrap_or(0).min(99);
+    json!({
+        "items": items,
+        "total": (total * 100.0).round() / 100.0,
+        "cashier": short_text(t.get("cashier"), 80),
+        "heldCount": held,
+        "at": now_iso()
+    })
+}
+
+// Guarda la copia más nueva y despierta al hilo. Devuelve su número de versión.
+fn preticket_store(t: Value) -> u64 {
+    let (m, c) = preticket_cell();
+    let v = match m.lock() {
+        Ok(mut s) => {
+            s.latest = t;
+            s.version += 1;
+            s.version
+        }
+        Err(_) => 0,
+    };
+    c.notify_all();
+    v
+}
+
+// Espera hasta `timeout` a que haya una copia sin enviar y la devuelve con su versión.
+fn preticket_pending(timeout: Duration) -> Option<(Value, u64)> {
+    let (m, c) = preticket_cell();
+    let guard = m.lock().ok()?;
+    let (guard, _) = c.wait_timeout_while(guard, timeout, |s| s.version == s.sent).ok()?;
+    if guard.version == guard.sent {
+        return None;
+    }
+    Some((guard.latest.clone(), guard.version))
+}
+
+fn preticket_mark_sent(version: u64) {
+    let (m, _) = preticket_cell();
+    if let Ok(mut s) = m.lock() {
+        if s.sent < version {
+            s.sent = version;
+        }
+    }
+}
+
+#[tauri::command]
+fn preticket_set(ticket: Value) -> Value {
+    let size = serde_json::to_string(&ticket).map(|s| s.len()).unwrap_or(usize::MAX);
+    if !ticket.is_object() || size > PRETICKET_MAX_BYTES {
+        return json!({"ok": false, "error": "Ticket no valido"});
+    }
+    preticket_store(preticket_clean(&ticket));
+    json!({"ok": true})
+}
+
+// Hilo aparte del de envío: nunca espera a la cola ni la retrasa.
+fn preticket_worker(app: tauri::AppHandle) {
+    std::thread::sleep(Duration::from_secs(10));
+    let backoff = [5u64, 15, 30, 60];
+    let mut fails = 0usize;
+    loop {
+        if preticket_pending(Duration::from_secs(3600)).is_none() {
+            continue;
+        }
+        // juntar en un solo envío los cambios seguidos (escanear varias piezas)
+        std::thread::sleep(Duration::from_millis(700));
+        let Some((ticket, version)) = preticket_pending(Duration::ZERO) else { continue };
+        let (token, status) = with_db(&app, |conn| {
+            let st = cloud_state(conn);
+            (clean_text(st.get("token")), clean_text(st.get("status")))
+        })
+        .unwrap_or_default();
+        let sent = if token.is_empty() || status != "aprobado" {
+            Err("Caja sin aprobar".to_string())
+        } else {
+            rpc_call("pos_preticket_push", &json!({"p_token": token, "p_ticket": ticket}))
+        };
+        match sent {
+            Ok(_) => {
+                fails = 0;
+                preticket_mark_sent(version);
+            }
+            Err(_) => {
+                fails = (fails + 1).min(backoff.len());
+                std::thread::sleep(Duration::from_secs(backoff[fails - 1]));
+            }
+        }
+    }
+}
+
 fn cloud_status(conn: &Connection) -> Value {
     let st = cloud_state(conn);
     let status = clean_text(st.get("status"));
@@ -3437,12 +3576,15 @@ fn main() {
             // envio a la nube en segundo plano (nunca bloquea la venta)
             let cloud_handle = handle.clone();
             std::thread::spawn(move || cloud_worker(cloud_handle));
+            // preticket para el panel (solo una copia del ticket en curso; no toca la base)
+            let preticket_handle = handle.clone();
+            std::thread::spawn(move || preticket_worker(preticket_handle));
             // caja en el celular por Wi-Fi: solo escucha si el administrador la prende
             let lan_handle_app = handle.clone();
             std::thread::spawn(move || lan_worker(lan_handle_app));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![backend_call, check_license, check_for_update, download_and_launch_update, sync_to_cloud, exit_app])
+        .invoke_handler(tauri::generate_handler![backend_call, check_license, check_for_update, download_and_launch_update, sync_to_cloud, exit_app, preticket_set])
         .run(tauri::generate_context!())
         .expect("error al ejecutar la aplicacion Tauri");
 }
@@ -3471,6 +3613,57 @@ mod tests {
     fn count(conn: &Connection) -> usize { list_items(conn, "products").len() }
     fn stock_of(conn: &Connection, sku: &str) -> f64 { num_of(get_item(conn, "products", sku).unwrap().get("stock")) }
 
+
+    // ---------- preticket para el panel ----------
+
+    #[test]
+    fn preticket_limpia_y_calcula_el_total() {
+        let lines: Vec<Value> = (0..250).map(|i| json!({"sku": format!("S{}", i), "barcode": "111", "name": "Agua", "qty": 1, "price": 1.5, "cost": 0.7})).collect();
+        let t = preticket_clean(&json!({"items": lines, "cashier": "Ana", "heldCount": 2}));
+        let items = t["items"].as_array().unwrap();
+        assert_eq!(items.len(), PRETICKET_MAX_LINES, "se acota a 200 renglones");
+        assert!(items[0].get("cost").is_none(), "el costo no sale de la caja");
+        assert_eq!(t["total"].as_f64().unwrap(), 300.0);
+        assert_eq!(t["cashier"], "Ana");
+        assert_eq!(t["heldCount"], 2);
+        let t2 = preticket_clean(&json!({"items": [{"sku":"A","name":"x".repeat(500),"qty":2,"price":12.345}, "basura", {"sku":"B","qty":-3,"price":10}]}));
+        let items2 = t2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 2, "lo que no es un renglón se ignora");
+        assert_eq!(items2[0]["name"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(items2[1]["qty"].as_f64().unwrap(), 0.0, "una cantidad negativa queda en 0");
+        assert_eq!(t2["total"].as_f64().unwrap(), 24.69);
+        let vacio = preticket_clean(&json!({}));
+        assert_eq!(vacio["items"].as_array().unwrap().len(), 0);
+        assert_eq!(vacio["total"].as_f64().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn preticket_no_toca_inventario_ni_ventas_ni_la_cola() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "BEB-0001", "111", "Agua", 12.0, 10.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).ok();
+        let before_outbox = outbox_count(&conn);
+        let before_moves = list_items(&conn, "moves").len();
+        let before_sales = list_items(&conn, "sales").len();
+        // la pantalla manda el ticket en curso varias veces mientras se arma
+        let v1 = preticket_store(preticket_clean(&json!({"items": [{"sku":"BEB-0001","name":"Agua","qty":1,"price":12}]})));
+        assert_eq!(preticket_set(json!({"items": [{"sku":"BEB-0001","name":"Agua","qty":3,"price":12}], "cashier":"Admin"}))["ok"], true);
+        assert_eq!(preticket_set(json!("no es un ticket"))["ok"], false);
+        let (last, v) = preticket_pending(Duration::ZERO).expect("hay una copia sin enviar");
+        assert!(v > v1, "queda solo la copia más nueva");
+        assert_eq!(last["items"][0]["qty"].as_f64().unwrap(), 3.0);
+        assert_eq!(last["total"].as_f64().unwrap(), 36.0);
+        preticket_mark_sent(v);
+        assert!(preticket_pending(Duration::ZERO).is_none(), "ya enviada no se repite");
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0, "la existencia no se mueve");
+        assert_eq!(outbox_count(&conn), before_outbox, "no se encola nada para la nube");
+        assert_eq!(list_items(&conn, "moves").len(), before_moves);
+        assert_eq!(list_items(&conn, "sales").len(), before_sales);
+        // al cobrar, la venta descuenta igual que siempre
+        dispatch("checkout", &json!({"clientId":"PRE-1","items":[{"sku":"BEB-0001","qty":3}],"payments":{"Efectivo":36.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 7.0, "el cobro descuenta 3");
+        assert_eq!(list_items(&conn, "sales").len(), before_sales + 1);
+    }
 
     // ---------- caja en el celular por Wi-Fi ----------
     fn lan_req(method: &str, path: &str, dev: &str, body: Value) -> HttpReq {

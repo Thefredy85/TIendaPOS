@@ -70,6 +70,30 @@ export async function setDeviceStatus(deviceId: string, status: 'aprobado' | 're
   check(await sb.rpc('pos_set_device_status', { p_device_id: deviceId, p_status: status }));
 }
 
+// ---------- preticket: lo que se está vendiendo en cada caja (solo lectura) ----------
+// Cada caja guarda una fila con su ticket en curso (migración 20261218000000_preticket.sql).
+
+export interface PreticketLine { sku: string | null; barcode: string | null; name: string | null; presentation: string | null; qty: number; price: number }
+export interface Preticket {
+  device_id: string; cashier: string | null; items: PreticketLine[]; item_count: number; total: number;
+  held_count: number; client_at: string | null; updated_at: string;
+}
+
+export async function listPretickets(businessId: string): Promise<Preticket[]> {
+  const rows = check(await sb.from('pos_pretickets')
+    .select('device_id, cashier, items, item_count, total, held_count, client_at, updated_at')
+    .eq('business_id', businessId));
+  return rows.map((r) => ({
+    ...r,
+    item_count: n(r.item_count) ?? 0,
+    total: n(r.total) ?? 0,
+    items: (Array.isArray(r.items) ? r.items : []).map((l: Record<string, unknown>) => ({
+      sku: (l.sku as string) ?? null, barcode: (l.barcode as string) ?? null, name: (l.name as string) ?? null,
+      presentation: (l.presentation as string) ?? null, qty: Number(l.qty) || 0, price: Number(l.price) || 0,
+    })),
+  })) as Preticket[];
+}
+
 // ---------- ventas ----------
 
 const SALE_COLS = 'id, device_id, ts, subtotal, total, payment_method, payment_breakdown, cashier, profit, notes, cancelled, cancelled_at, cancelled_by, cancelled_authorized_by';

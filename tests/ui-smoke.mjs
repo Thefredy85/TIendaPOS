@@ -75,6 +75,8 @@ async function newPage(browser) {
           if (cmd === 'backend_call') return await window.__bridge(args.op, args.payload || {}, args.sessionToken || '');
           if (cmd === 'check_license') return await window.__bridge('license_status', {}, '');
           if (cmd === 'check_for_update') return { available: false };
+          // preticket para el panel: se guarda cada copia que manda la pantalla
+          if (cmd === 'preticket_set') { (window.__pre = window.__pre || []).push(JSON.parse(JSON.stringify(args.ticket))); return { ok: true }; }
           return { ok: true };
         },
       },
@@ -982,6 +984,42 @@ async function main() {
       '17) se cobra y descuenta exacto (Coca 10→8, bubbalo 10→8, popotes 99→98, Agua intacta)',
       JSON.stringify([await stock('COC-0001'), await stock('12'), await stock('300'), await stock('BEB-0001')]));
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // 19) preticket: la caja manda lo que se está vendiendo para verlo en el panel, sin
+    // tocar el inventario; al cobrar, la venta descuenta igual que siempre y el ticket queda vacío
+    console.log('\n19) Preticket en el panel: ticket en curso, sin mover el inventario');
+    await seed();
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await openCash(page);
+    const lastPre = () => page.evaluate(() => (window.__pre || []).slice(-1)[0] || null);
+    await tapProduct(page, 'BEB-0001');
+    await page.fill('#scanInput', '222');
+    await page.press('#scanInput', 'Enter');
+    await page.waitForTimeout(300);
+    await page.click('#cartList [data-inc="BEB-0001"]');
+    const gotTicket = await page.waitForFunction(() => {
+      const t = (window.__pre || []).slice(-1)[0];
+      return !!t && t.items.length === 2 && t.items.some((i) => i.sku === 'BEB-0001' && i.qty === 2);
+    }, null, { timeout: 6000 }).then(() => true).catch(() => false);
+    const pre1 = await lastPre();
+    check(gotTicket, '19) la caja manda el ticket en curso (Agua x2, Refresco x1)', JSON.stringify(pre1));
+    check(!!pre1 && pre1.items.some((i) => i.name === 'Refresco' && i.qty === 1 && i.price === 18), '19) cada renglón lleva nombre, cantidad y precio');
+    check(!!pre1 && typeof pre1.cashier === 'string' && pre1.cashier.length > 0, '19) lleva quién está cobrando');
+    check((await stock('BEB-0001')) === 10 && (await stock('P1759000000000ABC')) === 5, '19) mandar el preticket no mueve la existencia (Agua 10, Refresco 5)');
+    const calls = await page.evaluate(() => (window.__pre || []).map((t) => JSON.stringify(t)));
+    check(calls.every((c, i) => i === 0 || c !== calls[i - 1]), '19) solo manda cuando el ticket cambia', String(calls.length));
+    await pay(page);
+    try { await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }); ok('19) el cobro se completa'); } catch { bad('19) el cobro se completa'); }
+    const emptied = await page.waitForFunction(() => {
+      const t = (window.__pre || []).slice(-1)[0];
+      return !!t && t.items.length === 0;
+    }, null, { timeout: 6000 }).then(() => true).catch(() => false);
+    check(emptied, '19) al cobrar, el panel recibe el ticket vacío');
+    check((await stock('BEB-0001')) === 8, '19) inventario: Agua 10 -> 8 al cobrar', `(quedo ${await stock('BEB-0001')})`);
+    check((await stock('P1759000000000ABC')) === 4, '19) inventario: Refresco 5 -> 4 al cobrar');
+    check(errors.length === 0, '19) sin errores de JavaScript', errors.join(' | '));
     await context.close();
 
     // 18) caja en el celular por Wi-Fi: la misma pantalla, abierta desde el navegador del

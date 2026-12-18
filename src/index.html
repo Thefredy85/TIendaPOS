@@ -481,6 +481,38 @@ $('authForm').onsubmit=submitAuth;$('authExitBtn').onclick=async()=>{const ok=aw
 })();
 </script>
 <script>
+/* Preticket: el panel web ve en vivo lo que se está vendiendo en esta caja, antes de cobrar.
+   Solo manda una copia del ticket en curso cuando cambia (renglones, total, cajero y tickets
+   en espera). No llama a ninguna operación que cambie ventas, productos o existencias.
+   En el celular (Wi-Fi) no se manda: el preticket es el de la caja principal. */
+(function(){
+  let lastSent=null;
+  function preticketSnapshot(){
+    if(typeof state==='undefined')return null;
+    const user=state.user;
+    const cart=user&&Array.isArray(state.cart)?state.cart:[];
+    return {
+      cashier:user?(user.displayName||user.username||''):'',
+      heldCount:user&&Array.isArray(state.heldTickets)?state.heldTickets.length:0,
+      items:cart.map(l=>({sku:String(l.sku||''),barcode:String(l.barcode||''),name:String(l.name||''),presentation:String(l.presentation||''),qty:Number(l.qty)||0,price:Number(l.price)||0}))
+    };
+  }
+  async function publishPreticket(){
+    if(document.body.classList.contains('lan-mode'))return;
+    const snap=preticketSnapshot();
+    if(!snap)return;
+    const key=JSON.stringify(snap);
+    if(key===lastSent)return;
+    try{
+      lastSent=key;
+      await window.__TAURI__.tauri.invoke('preticket_set',{ticket:snap});
+    }catch(_){/* sin el comando: no afecta la venta; se reintenta en el siguiente cambio */}
+  }
+  window.publishPreticket=publishPreticket;
+  setInterval(publishPreticket,1000);
+})();
+</script>
+<script>
 (function(){
   async function syncToCloudQuiet(){
     try{
