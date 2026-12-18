@@ -1724,6 +1724,9 @@ fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token
     Ok(json!({"ok": true, "movement": rec}))
 }
 
+// v0.2.22: los unicos movimientos que se pueden eliminar en la caja.
+const DELETABLE_MOVE_TYPES: [&str; 3] = ["entrada_compra", "salida_manual", "merma"];
+
 fn op_delete_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
     let user = current_user(true, conn, sessions, token)?.unwrap();
     assert_permission(conn, &user, "movements")?;
@@ -1738,6 +1741,19 @@ fn op_delete_movement(conn: &Connection, sessions: &mut HashMap<String, Session>
     let moves = list_items(conn, "moves");
     let mv = moves.iter().find(|m| clean_text(m.get("id")) == id).cloned()
         .ok_or_else(|| "Movimiento no encontrado".to_string())?;
+    // v0.2.22: solo se borran entradas, salidas y mermas hechas en la caja. Borrar el
+    // movimiento de una venta regresaba la existencia aunque la venta seguia cobrada, y
+    // borrar un "movimiento eliminado" volvia a aplicar el original (DELFOS, sep. 2026).
+    let mv_type = clean_text(mv.get("type"));
+    if mv_type == "venta" {
+        return Err("No se puede eliminar el movimiento de una venta. Para regresar la mercancía, cancela la venta.".into());
+    }
+    if !DELETABLE_MOVE_TYPES.contains(&mv_type.as_str()) {
+        return Err("Este movimiento no se puede eliminar. Solo se eliminan entradas, salidas y mermas; para corregir la existencia usa una entrada, una salida o el conteo físico.".into());
+    }
+    if id.starts_with("MOV-PANEL-") {
+        return Err("Este movimiento se hizo desde el panel. Se deshace desde el panel, en Modificados.".into());
+    }
     let products = list_items(conn, "products");
     let mv_sku = clean_text(mv.get("sku"));
     let product = products.iter().find(|p| clean_text(p.get("sku")) == mv_sku).cloned();
@@ -4533,6 +4549,174 @@ mod tests {
         assert_eq!(clean_text(bajas[0].get("user")), "Admin");
         // los demas productos intactos
         assert_eq!(stock_of(&conn, "BEB-0001"), 3.0);
+    }
+
+    // v0.2.22 (DELFOS): el bote de basura de Movimientos borraba CUALQUIER movimiento. Borrar
+    // el de una venta regresaba la existencia con la venta cobrada, y borrar un "movimiento
+    // eliminado" volvia a aplicar el original. Ahora solo entradas, salidas y mermas de la caja.
+    #[test]
+    fn solo_se_borran_entradas_salidas_y_mermas_hechas_en_la_caja() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "BEB-0001", "111", "Agua", 10.0, 10.0);
+        let moves_of = |conn: &Connection, ty: &str| -> Vec<Value> {
+            list_items(conn, "moves").into_iter().filter(|m| clean_text(m.get("sku")) == "BEB-0001" && clean_text(m.get("type")) == ty).collect()
+        };
+        // una venta de 3: su movimiento NO se borra, la existencia y la venta no cambian
+        dispatch("open_cash_register", &json!({"openingAmount":0}), &t, &conn, &mut s).unwrap();
+        dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"BEB-0001","qty":3}],"payments":{"Efectivo":30.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 7.0);
+        let venta_id = clean_text(moves_of(&conn, "venta")[0].get("id"));
+        let e = dispatch("delete_movement", &json!({"id": venta_id}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.contains("cancela la venta"), "{}", e);
+        assert_eq!(stock_of(&conn, "BEB-0001"), 7.0, "borrar la venta no regresa existencia");
+        assert!(get_item(&conn, "moves", &venta_id).is_some());
+        assert!(moves_of(&conn, "eliminacion_movimiento").is_empty());
+        // la forma correcta sigue funcionando: cancelar la venta devuelve una sola vez
+        dispatch("cancel_sale", &json!({"id":"V1"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        // la devolucion de una cancelacion tampoco se borra (volveria a descontar)
+        let dev_id = clean_text(moves_of(&conn, "devolucion_venta")[0].get("id"));
+        assert!(dispatch("delete_movement", &json!({"id": dev_id}), &t, &conn, &mut s).is_err());
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        // entrada de 5 equivocada: se borra y la existencia regresa exacto
+        let m = dispatch("movement", &json!({"sku":"BEB-0001","type":"entrada_compra","quantity":5}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 15.0);
+        dispatch("delete_movement", &json!({"id": clean_text(m["movement"].get("id"))}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        // salida y merma equivocadas: se borran y la mercancia regresa
+        let sa = dispatch("movement", &json!({"sku":"BEB-0001","type":"salida_manual","quantity":2,"reason":"error"}), &t, &conn, &mut s).unwrap();
+        let me = dispatch("movement", &json!({"sku":"BEB-0001","type":"merma","quantity":1,"reason":"Caducado"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 7.0);
+        dispatch("delete_movement", &json!({"id": clean_text(sa["movement"].get("id"))}), &t, &conn, &mut s).unwrap();
+        dispatch("delete_movement", &json!({"id": clean_text(me["movement"].get("id"))}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        // el registro "movimiento eliminado" no se borra (volveria a aplicar el original)
+        let del = moves_of(&conn, "eliminacion_movimiento");
+        assert_eq!(del.len(), 3);
+        for d in &del {
+            assert!(dispatch("delete_movement", &json!({"id": clean_text(d.get("id"))}), &t, &conn, &mut s).is_err());
+        }
+        assert_eq!(stock_of(&conn, "BEB-0001"), 10.0);
+        // un conteo fisico tampoco se borra
+        dispatch("count", &json!({"sku":"BEB-0001","countedStock":8}), &t, &conn, &mut s).unwrap();
+        let cnt = clean_text(moves_of(&conn, "ajuste_conteo")[0].get("id"));
+        assert!(dispatch("delete_movement", &json!({"id": cnt}), &t, &conn, &mut s).is_err());
+        assert_eq!(stock_of(&conn, "BEB-0001"), 8.0);
+        // lo hecho desde el panel se deshace en el panel, no en la caja
+        assert_eq!(apply_command(&conn, &mov("22222222-aaaa-4bbb-8ccc-000000000001", "BEB-0001", "merma", 2.0)).0, "aplicado");
+        assert_eq!(stock_of(&conn, "BEB-0001"), 6.0);
+        let e = dispatch("delete_movement", &json!({"id": "MOV-PANEL-22222222-aaaa-4bbb-8ccc-000000000001"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.contains("panel"), "{}", e);
+        assert_eq!(stock_of(&conn, "BEB-0001"), 6.0);
+        // una cantidad tecleada con el codigo de barras se rechaza (caso del 12 de sep.)
+        for q in [7622210267856.0_f64, 75010553.0] {
+            assert!(dispatch("movement", &json!({"sku":"BEB-0001","type":"entrada_compra","quantity":q}), &t, &conn, &mut s).is_err());
+            assert_eq!(apply_command(&conn, &json!({"id":"33333333-aaaa-4bbb-8ccc-000000000001","type":"stock_move","payload":{"internal_id":"BEB-0001","type":"entrada_compra","quantity":q,"reason":"x"}})).0, "rechazado");
+        }
+        assert_eq!(stock_of(&conn, "BEB-0001"), 6.0);
+    }
+
+    // v0.2.22: prueba de punta a punta del metodo de descuento. Cientos de operaciones al azar
+    // (ventas, entradas, salidas, mermas, conteos, cancelaciones, ventas y ordenes del panel repetidas,
+    // borrados permitidos y prohibidos) y despues de CADA una se comprueba que:
+    //  - la existencia de cada producto = inicial + suma de sus movimientos (sin contar los
+    //    registros de "movimiento eliminado", porque el original ya no esta);
+    //  - cada venta tiene sus movimientos de venta que descuentan exacto lo vendido, y cada
+    //    venta cancelada devolvio exacto una sola vez;
+    //  - nunca hay existencia negativa.
+    #[test]
+    fn la_existencia_siempre_cuadra_con_ventas_y_movimientos() {
+        for seed in [7u64, 2026, 1812] {
+            let (conn, mut s, t) = fresh();
+            let skus = ["A1", "A2", "A3"];
+            let initial = [5.0, 0.0, 12.0];
+            for (i, sku) in skus.iter().enumerate() { put(&conn, sku, &format!("75000{}", i), sku, 10.0, initial[i]); }
+            dispatch("open_cash_register", &json!({"openingAmount":0}), &t, &conn, &mut s).unwrap();
+            let mut rng = seed;
+            let mut next = |n: u64| -> u64 { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (rng >> 33) % n };
+            let mut sales: Vec<String> = vec![];
+            let mut cmd_ids: Vec<String> = vec![];
+            for step in 0..250 {
+                let sku = skus[next(3) as usize];
+                let q = (next(6) + 1) as f64;
+                match next(11) {
+                    0 | 1 | 2 => {
+                        let id = format!("S{}-{}", seed, step);
+                        let other = skus[next(3) as usize];
+                        let items = json!([{"sku":sku,"qty":q},{"sku":other,"qty":1}]);
+                        let total = (q + 1.0) * 10.0;
+                        if dispatch("checkout", &json!({"clientId":id,"items":items,"payments":{"Efectivo":total}}), &t, &conn, &mut s).is_ok() {
+                            sales.push(id.clone());
+                            // el mismo folio otra vez (reintento) no descuenta dos veces
+                            let _ = dispatch("checkout", &json!({"clientId":id,"items":items,"payments":{"Efectivo":total}}), &t, &conn, &mut s);
+                        }
+                    }
+                    3 => { let _ = dispatch("movement", &json!({"sku":sku,"type":"entrada_compra","quantity":q}), &t, &conn, &mut s); }
+                    4 => { let ty = if next(2) == 0 { "salida_manual" } else { "merma" }; let _ = dispatch("movement", &json!({"sku":sku,"type":ty,"quantity":q,"reason":"prueba"}), &t, &conn, &mut s); }
+                    5 => {
+                        // orden del panel; a veces llega repetida (se reintento el envio)
+                        let cid = if !cmd_ids.is_empty() && next(3) == 0 { cmd_ids[next(cmd_ids.len() as u64) as usize].clone() } else { format!("{:08x}-aaaa-4bbb-8ccc-{:012x}", seed, step) };
+                        let ty = ["entrada_compra", "salida_manual", "merma"][next(3) as usize];
+                        let _ = apply_command(&conn, &json!({"id":cid,"type":"stock_move","payload":{"internal_id":sku,"type":ty,"quantity":q,"reason":"panel"}}));
+                        cmd_ids.push(cid);
+                    }
+                    6 => { if !sales.is_empty() { let id = sales[next(sales.len() as u64) as usize].clone(); let _ = dispatch("cancel_sale", &json!({"id":id}), &t, &conn, &mut s); } }
+                    7 => { let _ = dispatch("count", &json!({"sku":sku,"countedStock":next(15) as f64}), &t, &conn, &mut s); }
+                    8 => {
+                        // venta cobrada desde el panel (celular); a veces la orden llega repetida
+                        let cid = format!("{:08x}-bbbb-4bbb-8ccc-{:012x}", seed, step);
+                        let cmd = json!({"id":cid,"type":"sale_create","payload":{"items":[{"sku":sku,"qty":q}],"paymentMethod":"Efectivo","by":"dueno@correo.com"}});
+                        if apply_command(&conn, &cmd).0 == "aplicado" {
+                            sales.push(format!("SALE-PANEL-{}", cid));
+                            if next(2) == 0 { let _ = apply_command(&conn, &cmd); }
+                        }
+                    }
+                    _ => {
+                        // borrar un movimiento cualquiera: solo debe pasar con entradas, salidas y mermas de la caja
+                        let all = list_items(&conn, "moves");
+                        if !all.is_empty() {
+                            let m = all[next(all.len() as u64) as usize].clone();
+                            let ty = clean_text(m.get("type"));
+                            let id = clean_text(m.get("id"));
+                            let before = stock_of(&conn, &clean_text(m.get("sku")));
+                            let r = dispatch("delete_movement", &json!({"id": id}), &t, &conn, &mut s);
+                            let allowed = DELETABLE_MOVE_TYPES.contains(&ty.as_str()) && !id.starts_with("MOV-PANEL-");
+                            if !allowed {
+                                assert!(r.is_err(), "semilla {} paso {}: se dejo borrar un movimiento de tipo {}", seed, step, ty);
+                                assert_eq!(stock_of(&conn, &clean_text(m.get("sku"))), before);
+                            }
+                        }
+                    }
+                }
+                // --- comprobaciones despues de cada paso ---
+                let moves = list_items(&conn, "moves");
+                for (i, sku) in skus.iter().enumerate() {
+                    let sum: f64 = moves.iter()
+                        .filter(|m| clean_text(m.get("sku")) == *sku && clean_text(m.get("type")) != "eliminacion_movimiento")
+                        .map(|m| num_of(m.get("quantity"))).sum();
+                    let st = stock_of(&conn, sku);
+                    assert!((st - (initial[i] + sum)).abs() < 1e-9, "semilla {} paso {}: {} tiene {} y sus movimientos dan {}", seed, step, sku, st, initial[i] + sum);
+                    assert!(st >= -1e-9, "semilla {} paso {}: {} quedo en negativo ({})", seed, step, sku, st);
+                }
+                for sale in list_items(&conn, "sales") {
+                    let sid = clean_text(sale.get("id"));
+                    let cancelled = truthy_opt(sale.get("cancelled"));
+                    let lines: Vec<Value> = serde_json::from_str(&clean_text(sale.get("itemsJson"))).unwrap_or_default();
+                    assert!(!lines.is_empty(), "semilla {} paso {}: la venta {} no tiene lineas", seed, step, sid);
+                    for sku in skus.iter() {
+                        let sold: f64 = lines.iter().filter(|l| clean_text(l.get("sku")) == *sku).map(|l| num_of(l.get("qty"))).sum();
+                        let ventas: f64 = moves.iter().filter(|m| clean_text(m.get("reference")) == sid && clean_text(m.get("type")) == "venta" && clean_text(m.get("sku")) == *sku)
+                            .map(|m| num_of(m.get("quantity"))).sum();
+                        let devs: f64 = moves.iter().filter(|m| clean_text(m.get("reference")) == sid && clean_text(m.get("type")) == "devolucion_venta" && clean_text(m.get("sku")) == *sku)
+                            .map(|m| num_of(m.get("quantity"))).sum();
+                        assert!((ventas + sold).abs() < 1e-9, "semilla {} paso {}: la venta {} vendio {} de {} y descontó {}", seed, step, sid, sold, sku, -ventas);
+                        let expected_dev = if cancelled { sold } else { 0.0 };
+                        assert!((devs - expected_dev).abs() < 1e-9, "semilla {} paso {}: la venta {} devolvio {} de {} (esperado {})", seed, step, sid, devs, sku, expected_dev);
+                    }
+                }
+            }
+            assert!(!sales.is_empty(), "semilla {}: la prueba debe cobrar ventas", seed);
+        }
     }
 
     // v0.2.19: cada cambio a un producto (en la caja o desde el panel) queda en Movimientos
