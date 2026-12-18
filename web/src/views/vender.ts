@@ -1,6 +1,6 @@
 import type { Ctx } from '../main';
 import { createSale, listProducts, recentChanges, type PayMethod, type Product, type RemoteChange } from '../api';
-import { askConfirm, codeKey, esc, fmtMoney, fmtQty, icon, paintIcons, toast } from '../ui';
+import { askConfirm, codeKey, esc, fmtMoney, fmtQty, fmtTime, icon, paintIcons, toast } from '../ui';
 
 // Prueba: vender desde el panel (celular o computadora). El panel no descuenta nada:
 // deja una orden "sale_create" y la caja la aplica con sus propias reglas y precios
@@ -36,6 +36,10 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
         <p class="small muted">El precio y la existencia finales los pone la caja. Si no alcanza o la caja está cerrada, la venta no se registra y aquí te dice por qué.</p>
       </div>
       <div id="status"></div>
+      <div class="card pad sell-recent">
+        <h3>${icon('history')} Ventas de hoy desde el panel</h3>
+        <ul class="list" id="recent"><li class="muted small">Cargando…</li></ul>
+      </div>
     </div>`;
   paintIcons();
   const q = el.querySelector<HTMLInputElement>('#q')!;
@@ -43,6 +47,7 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
   const cartEl = el.querySelector<HTMLElement>('#cart')!;
   const go = el.querySelector<HTMLButtonElement>('#go')!;
   const status = el.querySelector<HTMLElement>('#status')!;
+  const recentEl = el.querySelector<HTMLElement>('#recent')!;
   let products: Product[] = [];
   let cart: Line[] = [];
   let pay: PayMethod = 'Efectivo';
@@ -137,11 +142,34 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     };
   }
 
-  // Seguimiento de la orden: tiempo real + revisión cada 5 s por si el aviso no llega
-  const PILL: Record<RemoteChange['status'], string> = { pendiente: 'wait', aplicado: 'ok', rechazado: 'bad', cancelado: 'off' };
+  // Seguimiento: la lista de ventas de hoy sale de la nube, así que sigue ahí aunque
+  // salgas de esta pantalla y regreses. Tiempo real + revisión cada 5 s por si el aviso no llega.
+  const PILL: Record<RemoteChange['status'], [string, string]> = {
+    pendiente: ['wait', 'Esperando a la caja'], aplicado: ['ok', 'Registrada'],
+    rechazado: ['bad', 'No registrada'], cancelado: ['off', 'Cancelada'],
+  };
+  const nameOf = (sku: string) => products.find((p) => p.internal_id === sku)?.name ?? sku;
+  const priceOf = (sku: string) => products.find((p) => p.internal_id === sku)?.price ?? 0;
+  const drawRecent = (list: RemoteChange[]) => {
+    const today = new Date().toDateString();
+    const sales = list.filter((c) => c.type === 'sale_create' && new Date(c.created_at).toDateString() === today).slice(0, 15);
+    recentEl.innerHTML = sales.length ? sales.map((c) => {
+      const items = c.payload.items ?? [];
+      const [cls, label] = PILL[c.status] ?? ['off', c.status];
+      const sum = items.reduce((a, it) => a + priceOf(it.sku) * it.qty, 0);
+      return `<li>
+        <div class="grow"><div>${esc(items.map((it) => `${fmtQty(it.qty)} × ${nameOf(it.sku)}`).join(', '))}</div>
+          <div class="small muted">${fmtTime(c.created_at)} · ${esc(c.payload.paymentMethod ?? '')} · ${fmtMoney(sum)}</div>
+          ${c.status === 'rechazado' && c.result ? `<div class="small bad-text">${esc(c.result)}</div>` : ''}</div>
+        <span class="pill ${cls}">${label}</span></li>`;
+    }).join('') : '<li class="muted small">Todavía no hay ventas desde el panel hoy.</li>';
+  };
   const check = async () => {
+    const list = await recentChanges(ctx.business.id, 1).catch(() => null);
+    if (!list) return;
+    drawRecent(list);
     if (!waiting) return;
-    const c = (await recentChanges(ctx.business.id, 1).catch(() => [])).find((x) => x.id === waiting);
+    const c = list.find((x) => x.id === waiting);
     if (!c || c.status === 'pendiente') return;
     waiting = null;
     if (c.status === 'aplicado') {
@@ -151,7 +179,6 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     } else {
       status.innerHTML = `<div class="banner bad">${icon('triangle-alert')}<span>La caja no registró la venta: ${esc(c.result ?? c.status)}. El ticket sigue aquí.</span></div>`;
     }
-    void PILL;
     drawCart();
     paintIcons();
   };
@@ -165,8 +192,9 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     go.disabled = true;
     try {
       waiting = await createSale(ctx.business.id, cart.map((l) => ({ sku: l.p.internal_id, qty: l.qty })), pay);
-      status.innerHTML = `<div class="banner wait">${icon('history')}<span>Esperando a la caja… La registra en su siguiente revisión si está encendida y con internet.</span></div>`;
+      status.innerHTML = `<div class="banner wait">${icon('history')}<span>Esperando a la caja… La registra en su siguiente revisión si está encendida y con internet. Puedes salir: abajo verás cómo terminó.</span></div>`;
       paintIcons();
+      void check();
     } catch (e) {
       toast((e as Error).message);
       go.disabled = false;
@@ -175,5 +203,6 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
 
   await load();
   drawCart();
+  void check();
   q.focus();
 }

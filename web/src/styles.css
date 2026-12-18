@@ -209,7 +209,9 @@ a { color: var(--accent); }
 
 /* prueba: vender desde el panel */
 .sell { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
-.sell #status { grid-column: 1 / -1; }
+.sell #status, .sell-recent { grid-column: 1 / -1; }
+.sell-recent h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 15px; }
+.sell-recent .bad-text { color: var(--danger); }
 .sell-search { display: flex; gap: 8px; }
 .sell-search input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 16px; }
 .sell video { width: 100%; max-height: 240px; border-radius: 8px; margin-top: 8px; background: #000; object-fit: cover; }
