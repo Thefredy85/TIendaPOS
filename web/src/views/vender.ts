@@ -20,7 +20,8 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     return;
   }
   el.innerHTML = `<div class="sell">
-      <div class="card pad sell-pick">
+      <div class="card pad sell-pick" id="pick">
+        <div class="sell-last" id="last" hidden></div>
         <div class="sell-search">
           <input type="search" id="q" placeholder="Nombre o código de barras" autocomplete="off" enterkeyhint="search">
           ${DetectorCtor ? `<button class="btn" id="scan">${icon('scan-barcode')} Escanear</button>` : ''}
@@ -36,9 +37,8 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
         <div class="sell-total"><span>Total</span><b class="num" id="total">${fmtMoney(0)}</b></div>
         <div class="sell-pays" id="pays">${PAYS.map((p, i) => `<button class="btn${i === 0 ? ' primary' : ''}" data-pay="${p}">${p}</button>`).join('')}</div>
         <button class="btn primary sell-go" id="go" disabled>${icon('check')} Cobrar</button>
-        <p class="small muted">El precio y la existencia finales los pone la caja. Si no alcanza o la caja está cerrada, la venta no se registra y aquí te dice por qué.</p>
+        <p class="small muted">Al cobrar, el ticket se vacía y puedes seguir vendiendo. La caja registra cada venta con sus precios y existencias; arriba ves si la última llegó.</p>
       </div>
-      <div id="status"></div>
       <div class="card pad sell-recent">
         <h3>${icon('history')} Ventas de hoy desde el panel</h3>
         <ul class="list" id="recent"><li class="muted small">Cargando…</li></ul>
@@ -50,7 +50,7 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
   const results = el.querySelector<HTMLElement>('#results')!;
   const cartEl = el.querySelector<HTMLElement>('#cart')!;
   const go = el.querySelector<HTMLButtonElement>('#go')!;
-  const status = el.querySelector<HTMLElement>('#status')!;
+  const lastEl = el.querySelector<HTMLElement>('#last')!;
   const recentEl = el.querySelector<HTMLElement>('#recent')!;
   const catsEl = el.querySelector<HTMLElement>('#cats')!;
   const tilesEl = el.querySelector<HTMLElement>('#tiles')!;
@@ -59,7 +59,13 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
   let products: Product[] = [];
   let cart: Line[] = [];
   let pay: PayMethod = 'Efectivo';
-  let waiting: string | null = null;
+  // Ventas enviadas en esta pantalla: lo que llevaban, para poder volver a cargarlas si la caja no las registra
+  interface Sent { lines: Line[]; total: number; pay: PayMethod; at: string }
+  const sent = new Map<string, Sent>();
+  let lastId: string | null = null;
+  let lastStatus: RemoteChange['status'] = 'pendiente';
+  let lastReason = '';
+  let sending = false;
 
   const load = async () => {
     try {
@@ -100,10 +106,13 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
           <button class="icon-btn" data-inc="${i}" aria-label="Uno más">${icon('plus')}</button></div></li>`).join('')
       : '<li class="muted small">El ticket está vacío. Busca o escanea un producto.</li>';
     el.querySelector('#total')!.textContent = fmtMoney(total());
-    go.disabled = !cart.length || waiting !== null;
+    go.disabled = !cart.length || sending;
     const count = cart.reduce((a, l) => a + l.qty, 0);
-    bar.hidden = !cart.length;
-    bar.innerHTML = `${icon('shopping-cart')} ${fmtQty(count)} artículo${count === 1 ? '' : 's'} · <b>${fmtMoney(total())}</b> <span>Ver ticket</span>`;
+    bar.hidden = !cart.length && !lastId;
+    bar.classList.toggle('last', !cart.length);
+    bar.innerHTML = cart.length
+      ? `${icon('shopping-cart')} ${fmtQty(count)} artículo${count === 1 ? '' : 's'} · <b>${fmtMoney(total())}</b> <span>Ver ticket</span>`
+      : lastId ? `${lastPill()} <span>Última venta ${fmtMoney(sent.get(lastId)?.total ?? 0)}</span>` : '';
     drawTiles();
     paintIcons();
     cartEl.querySelectorAll<HTMLElement>('[data-inc]').forEach((b) => { b.onclick = () => add(cart[Number(b.dataset.inc)].p); });
@@ -181,6 +190,30 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     pendiente: ['wait', 'Esperando a la caja'], aplicado: ['ok', 'Registrada'],
     rechazado: ['bad', 'No registrada'], cancelado: ['off', 'Cancelada'],
   };
+  const lastPill = () => {
+    const [cls, label] = PILL[lastStatus] ?? ['off', lastStatus];
+    return `<span class="pill ${cls}">${lastStatus === 'pendiente' ? 'Enviada, esperando a la caja' : label}</span>`;
+  };
+  // Indicador chico de la última venta: enviada, registrada o no registrada (con el motivo)
+  const drawLast = () => {
+    const info = lastId ? sent.get(lastId) : undefined;
+    lastEl.hidden = !info;
+    if (!info) return;
+    lastEl.innerHTML = `${lastPill()}<span class="small muted">Última venta ${fmtMoney(info.total)} · ${esc(info.pay)} · ${fmtTime(info.at)}</span>
+      ${lastStatus === 'rechazado' ? `<span class="small bad-text">${esc(lastReason)}</span><button class="btn" id="reload">${icon('rotate-ccw')} Volver a cargarla</button>` : ''}`;
+    lastEl.querySelector<HTMLButtonElement>('#reload')?.addEventListener('click', () => {
+      for (const l of info.lines) {
+        const line = cart.find((x) => x.p.internal_id === l.p.internal_id);
+        if (line) line.qty += l.qty; else cart.push({ p: products.find((p) => p.internal_id === l.p.internal_id) ?? l.p, qty: l.qty });
+      }
+      if (lastId) sent.delete(lastId);
+      lastId = null;
+      drawLast();
+      drawCart();
+      toast('La venta está otra vez en el ticket');
+    });
+    paintIcons();
+  };
   const nameOf = (sku: string) => products.find((p) => p.internal_id === sku)?.name ?? sku;
   const priceOf = (sku: string) => products.find((p) => p.internal_id === sku)?.price ?? 0;
   const drawRecent = (list: RemoteChange[]) => {
@@ -197,44 +230,54 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
         <span class="pill ${cls}">${label}</span></li>`;
     }).join('') : '<li class="muted small">Todavía no hay ventas desde el panel hoy.</li>';
   };
+  const done = new Set<string>();
   const check = async () => {
     const list = await recentChanges(ctx.business.id, 1).catch(() => null);
     if (!list) return;
     drawRecent(list);
-    if (!waiting) return;
-    const c = list.find((x) => x.id === waiting);
-    if (!c || c.status === 'pendiente') return;
-    waiting = null;
-    if (c.status === 'aplicado') {
-      status.innerHTML = `<div class="banner ok">${icon('check')}<span>La caja registró la venta de ${fmtMoney(total())} (${esc(pay)}).</span></div>`;
-      cart = [];
-      void load();
-    } else {
-      status.innerHTML = `<div class="banner bad">${icon('triangle-alert')}<span>La caja no registró la venta: ${esc(c.result ?? c.status)}. El ticket sigue aquí.</span></div>`;
+    // Cuando la caja registra una venta enviada desde aquí, se vuelven a leer las existencias
+    let reload = false;
+    for (const id of sent.keys()) {
+      const c = list.find((x) => x.id === id);
+      if (c && c.status !== 'pendiente' && !done.has(id)) { done.add(id); if (c.status === 'aplicado') reload = true; }
     }
-    drawCart();
-    paintIcons();
+    const c = lastId ? list.find((x) => x.id === lastId) : undefined;
+    if (c && (c.status !== lastStatus || (c.result ?? '') !== lastReason)) {
+      lastStatus = c.status;
+      lastReason = c.result ?? '';
+      drawLast();
+      drawCart();
+    }
+    if (reload) void load();
   };
   ctx.onChange((t) => { if (t === 'pos_commands') void check(); });
   ctx.every(5000, () => void check());
 
   go.onclick = async () => {
-    if (!cart.length || waiting) return;
+    if (!cart.length || sending) return;
     const ok = await askConfirm(`¿Cobrar ${fmtMoney(total())} en ${pay}?\n${cart.map((l) => `${fmtQty(l.qty)} × ${l.p.name ?? l.p.internal_id}`).join('\n')}`, 'Cobrar');
     if (!ok) return;
+    sending = true;
     go.disabled = true;
     try {
-      waiting = await createSale(ctx.business.id, cart.map((l) => ({ sku: l.p.internal_id, qty: l.qty })), pay);
-      status.innerHTML = `<div class="banner wait">${icon('history')}<span>Esperando a la caja… La registra en su siguiente revisión si está encendida y con internet. Puedes salir: abajo verás cómo terminó.</span></div>`;
-      paintIcons();
+      const id = await createSale(ctx.business.id, cart.map((l) => ({ sku: l.p.internal_id, qty: l.qty })), pay);
+      sent.set(id, { lines: cart.map((l) => ({ ...l })), total: total(), pay, at: new Date().toISOString() });
+      lastId = id;
+      lastStatus = 'pendiente';
+      lastReason = '';
+      cart = [];
+      toast('Venta enviada a la caja');
+      drawLast();
       void check();
     } catch (e) {
       toast((e as Error).message);
-      go.disabled = false;
+    } finally {
+      sending = false;
+      drawCart();
     }
   };
 
-  bar.onclick = () => el.querySelector('#ticket')!.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  bar.onclick = () => el.querySelector(cart.length ? '#ticket' : '#pick')!.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   await load();
   drawCart();

@@ -244,7 +244,12 @@ a { color: var(--accent); }
   }
   .sell-bar span { margin-left: auto; text-decoration: underline; }
   .side-closed .sell-bar:not([hidden]) { bottom: 14px; }
+  .sell-bar.last:not([hidden]) { background: var(--panel); color: inherit; border: 1px solid var(--line); padding: 8px 12px; font-size: 13px; }
+  .sell-bar.last span { text-decoration: none; }
 }
+/* indicador de la última venta enviada desde Vender */
+.sell-last { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.sell-last .btn { padding: 4px 10px; font-size: 13px; }
 /* menú de secciones cerrado: más espacio para trabajar */
 .top-title { display: flex; align-items: flex-start; gap: 10px; }
 .side-toggle { margin-top: 2px; }
