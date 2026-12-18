@@ -983,6 +983,73 @@ async function main() {
       JSON.stringify([await stock('COC-0001'), await stock('12'), await stock('300'), await stock('BEB-0001')]));
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+
+    // Reporte de DELFOS (v0.2.22): el inventario no cuadraba. El bote de basura borraba cualquier
+    // movimiento (también el de una venta) y en "Sin existencia" se tecleaban entradas de más.
+    console.log('\n18) Solo se borran entradas, salidas y mermas; una entrada grande desde la venta se confirma');
+    await seed([product('BID-0181', '7501000000181', 'Bida mango 500', 15, 3), product('PAL-0001', '7501000000999', 'Paleta', 6, 0)]);
+    const token18 = (await call('login', { code: '1234' })).sessionToken;
+    const moves18 = async (sku) => (await call('history', { kind: 'moves', from: '2000-01-01T00:00:00Z', to: '' }, token18)).rows.filter((m) => m.sku === sku);
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page).catch(() => {});
+    // a) se venden 2 Bida (3 -> 1)
+    await scan('7501000000181');
+    if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn');
+    await scan('7501000000181');
+    if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn'); // queda 1: aviso de inventario bajo
+    await pay(page);
+    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
+    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForTimeout(600);
+    check((await stock('BID-0181')) === 1, '18) la venta descuenta exacto (3 -> 1)', String(await stock('BID-0181')));
+    // b) una entrada equivocada de 5 en Movimientos
+    await call('movement', { sku: 'BID-0181', type: 'entrada_compra', quantity: 5 }, token18);
+    await page.evaluate(async () => { dropRangeCache(); await loadData(); show('movements'); });
+    await page.waitForSelector('#view-movements:not(.hide)');
+    await page.waitForTimeout(400);
+    const m18 = await moves18('BID-0181');
+    const venta18 = m18.find((m) => m.type === 'venta');
+    const entrada18 = m18.find((m) => m.type === 'entrada_compra');
+    check(!!venta18 && (await page.locator(`#movesTable [data-delete-move="${venta18.id}"]`).count()) === 0, '18) la fila de la venta NO tiene bote de basura');
+    check(!!entrada18 && (await page.locator(`#movesTable [data-delete-move="${entrada18.id}"]`).count()) === 1, '18) la fila de la entrada sí tiene bote de basura');
+    // c) aunque alguien llame al borrado de la venta, se rechaza y nada cambia
+    const r18 = await call('delete_movement', { id: venta18 ? venta18.id : 'x' }, token18);
+    check(!!r18 && (r18.ok === false || r18.error) && (await stock('BID-0181')) === 6, '18) borrar el movimiento de una venta se rechaza y la existencia no se mueve (6)', JSON.stringify(r18).slice(0, 160));
+    // d) borrar la entrada equivocada desde la pantalla regresa la existencia exacta (6 -> 1)
+    await page.click(`#movesTable [data-delete-move="${entrada18.id}"]`);
+    await page.waitForSelector('#confirmDialog[open]', { timeout: 4000 }).catch(() => {});
+    await page.click('#acceptConfirmBtn');
+    await page.waitForTimeout(900);
+    check((await stock('BID-0181')) === 1, '18) borrar la entrada equivocada regresa la existencia (6 -> 1)', String(await stock('BID-0181')));
+    const del18 = (await moves18('BID-0181')).filter((m) => m.type === 'eliminacion_movimiento');
+    check(del18.length === 1 && (await page.locator(`#movesTable [data-delete-move="${del18[0].id}"]`).count()) === 0, '18) el registro "Movimiento eliminado" queda y no tiene bote de basura');
+    // e) "Sin existencia": 35 cuando el ticket pide 1 se confirma; al cancelar no entra nada
+    await page.evaluate(() => show('pos'));
+    await scan('7501000000999');
+    await page.waitForSelector('#noStockDialog[open]', { timeout: 4000 }).catch(() => {});
+    await page.fill('#noStockQty', '35');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForSelector('#confirmDialog[open]', { timeout: 4000 }).catch(() => {});
+    const c18 = await page.locator('#confirmMessage').innerText().catch(() => '');
+    check(/Entrada de 35/.test(c18) && /solo necesita 1/.test(c18) && /de 0 a 35/.test(c18), '18) una entrada de 35 cuando falta 1 pide confirmar (0 → 35)', c18);
+    await page.click('#cancelConfirmBtn');
+    await page.waitForTimeout(400);
+    check((await stock('PAL-0001')) === 0 && (await moves18('PAL-0001')).length === 0, '18) al cancelar no entra nada');
+    check((await page.locator('#noStockDialog[open]').count()) > 0, '18) y regresa a "Sin existencia" para corregir la cantidad');
+    // con la cantidad correcta (3) no pregunta de más, entra y se vende
+    await page.fill('#noStockQty', '3');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForFunction(() => state.cart.some((l) => l.sku === 'PAL-0001'), null, { timeout: 6000 }).catch(() => {});
+    check((await page.locator('#confirmDialog[open]').count()) === 0 && (await stock('PAL-0001')) === 3, '18) una entrada normal (3) no pide confirmar y suma exacto', String(await stock('PAL-0001')));
+    await pay(page);
+    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
+    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForTimeout(600);
+    check((await stock('PAL-0001')) === 2 && (await stock('BID-0181')) === 1, '18) se cobra y descuenta exacto (Paleta 3 -> 2, Bida intacta en 1)', JSON.stringify([await stock('PAL-0001'), await stock('BID-0181')]));
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();
