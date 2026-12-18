@@ -62,6 +62,7 @@ const home = () => (ctx?.role === 'superadmin' ? 'tiendas' : 'inicio');
 
 const app = document.getElementById('app')!;
 const BIZ_KEY = 'panel.business';
+const SIDE_KEY = 'panel.menu'; // menú de secciones abierto o cerrado, se recuerda en este navegador
 let businesses: Business[] = [];
 let email = '';
 let ctx: Ctx | null = null;
@@ -163,7 +164,8 @@ function shell(current: string): string {
   // el superadmin ve las alertas de todas las tiendas: ahí el selector de tienda no aplica
   const allStores = current === 'tiendas' || (current === 'alertas' && ctx!.role === 'superadmin');
   const heading = current === 'tiendas' ? 'Todas las tiendas' : allStores ? 'Alertas de todas las tiendas' : esc(bizLabel(ctx!.business));
-  return `<div class="layout">
+  const closed = localStorage.getItem(SIDE_KEY) === 'cerrado';
+  return `<div class="layout${closed ? ' side-closed' : ''}">
     <nav class="side" aria-label="Secciones">
       <div class="brand">${icon('store')} Tienda POS</div>
       ${nav}
@@ -171,7 +173,8 @@ function shell(current: string): string {
     </nav>
     <main class="main">
       <div class="top">
-        <div><h1>${heading}</h1><div class="sub" id="sub"></div></div>
+        <div class="top-title"><button class="icon-btn side-toggle" id="side-toggle" aria-label="${closed ? 'Mostrar menú' : 'Ocultar menú'}" title="${closed ? 'Mostrar menú' : 'Ocultar menú'}">${icon(closed ? 'panel-left-open' : 'panel-left-close')}</button>
+          <div><h1>${heading}</h1><div class="sub" id="sub"></div></div></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           ${businesses.length > 1 && !allStores ? `<select class="biz-select" id="biz" aria-label="Negocio">${options}</select>` : ''}
           <button class="btn top-logout" id="logout-top" title="${esc(email)}">${icon('log-out')} Salir</button>
@@ -190,6 +193,16 @@ function render() {
   paintIcons();
   document.getElementById('logout')!.onclick = logout;
   document.getElementById('logout-top')!.onclick = logout;
+  document.getElementById('side-toggle')!.onclick = () => {
+    const layout = app.querySelector('.layout')!;
+    const nowClosed = layout.classList.toggle('side-closed');
+    localStorage.setItem(SIDE_KEY, nowClosed ? 'cerrado' : 'abierto');
+    const btn = document.getElementById('side-toggle')!;
+    const label = nowClosed ? 'Mostrar menú' : 'Ocultar menú';
+    btn.setAttribute('aria-label', label); btn.title = label;
+    btn.innerHTML = icon(nowClosed ? 'panel-left-open' : 'panel-left-close');
+    paintIcons();
+  };
   const biz = document.getElementById('biz') as HTMLSelectElement | null;
   if (biz) biz.onchange = () => selectBusiness(businesses.find((b) => b.id === biz.value)!);
   void refreshBadge();

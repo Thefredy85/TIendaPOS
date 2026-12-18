@@ -20,15 +20,18 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     return;
   }
   el.innerHTML = `<div class="sell">
-      <div class="card pad">
+      <div class="card pad sell-pick">
         <div class="sell-search">
           <input type="search" id="q" placeholder="Nombre o código de barras" autocomplete="off" enterkeyhint="search">
           ${DetectorCtor ? `<button class="btn" id="scan">${icon('scan-barcode')} Escanear</button>` : ''}
         </div>
         <video id="cam" playsinline muted hidden></video>
         <ul class="list" id="results"></ul>
+        <div class="sell-cats" id="cats"></div>
+        <div class="sell-tiles" id="tiles"></div>
       </div>
-      <div class="card pad">
+      <div class="card pad sell-ticket" id="ticket">
+        <h3>${icon('shopping-cart')} Ticket</h3>
         <ul class="list" id="cart"></ul>
         <div class="sell-total"><span>Total</span><b class="num" id="total">${fmtMoney(0)}</b></div>
         <div class="sell-pays" id="pays">${PAYS.map((p, i) => `<button class="btn${i === 0 ? ' primary' : ''}" data-pay="${p}">${p}</button>`).join('')}</div>
@@ -40,6 +43,7 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
         <h3>${icon('history')} Ventas de hoy desde el panel</h3>
         <ul class="list" id="recent"><li class="muted small">Cargando…</li></ul>
       </div>
+      <button class="sell-bar" id="bar" hidden></button>
     </div>`;
   paintIcons();
   const q = el.querySelector<HTMLInputElement>('#q')!;
@@ -48,6 +52,10 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
   const go = el.querySelector<HTMLButtonElement>('#go')!;
   const status = el.querySelector<HTMLElement>('#status')!;
   const recentEl = el.querySelector<HTMLElement>('#recent')!;
+  const catsEl = el.querySelector<HTMLElement>('#cats')!;
+  const tilesEl = el.querySelector<HTMLElement>('#tiles')!;
+  const bar = el.querySelector<HTMLButtonElement>('#bar')!;
+  let category = '';
   let products: Product[] = [];
   let cart: Line[] = [];
   let pay: PayMethod = 'Efectivo';
@@ -56,9 +64,30 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
   const load = async () => {
     try {
       products = (await listProducts(ctx.business.id)).filter((p) => p.active !== false);
+      drawTiles();
     } catch (e) {
       results.innerHTML = `<li class="muted small">No se pudieron cargar los productos: ${esc((e as Error).message)}</li>`;
     }
+  };
+
+  // Cuadros como en la caja: categorías arriba y productos de la categoría elegida
+  const drawTiles = () => {
+    const cats = [...new Set(products.map((p) => p.category || 'Sin categoría'))].sort((a, b) => a.localeCompare(b, 'es'));
+    if (category && !cats.includes(category)) category = '';
+    catsEl.innerHTML = ['', ...cats].map((c) =>
+      `<button class="chip${c === category ? ' on' : ''}" data-cat="${esc(c)}">${c ? esc(c) : 'Todas'}</button>`).join('');
+    catsEl.querySelectorAll<HTMLElement>('[data-cat]').forEach((b) => { b.onclick = () => { category = b.dataset.cat ?? ''; drawTiles(); }; });
+    const shown = products.filter((p) => !category || (p.category || 'Sin categoría') === category);
+    tilesEl.innerHTML = shown.length ? shown.map((p, i) => {
+      const inCart = cart.find((l) => l.p.internal_id === p.internal_id)?.qty ?? 0;
+      const out = (p.stock ?? 0) <= 0;
+      return `<button class="tile${out ? ' out' : ''}${inCart ? ' in' : ''}" data-t="${i}">
+        <span class="tname">${esc(p.name ?? p.internal_id)}</span>
+        <b class="num">${fmtMoney(p.price)}</b>
+        <small class="muted">${out ? 'Sin existencia' : `Hay ${fmtQty(p.stock)}`}</small>
+        ${inCart ? `<span class="tqty">${fmtQty(inCart)}</span>` : ''}</button>`;
+    }).join('') : '<div class="muted small">No hay productos en esta categoría.</div>';
+    tilesEl.querySelectorAll<HTMLElement>('[data-t]').forEach((b) => { b.onclick = () => add(shown[Number(b.dataset.t)]); });
   };
 
   const total = () => cart.reduce((a, l) => a + (l.p.price ?? 0) * l.qty, 0);
@@ -72,6 +101,10 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
       : '<li class="muted small">El ticket está vacío. Busca o escanea un producto.</li>';
     el.querySelector('#total')!.textContent = fmtMoney(total());
     go.disabled = !cart.length || waiting !== null;
+    const count = cart.reduce((a, l) => a + l.qty, 0);
+    bar.hidden = !cart.length;
+    bar.innerHTML = `${icon('shopping-cart')} ${fmtQty(count)} artículo${count === 1 ? '' : 's'} · <b>${fmtMoney(total())}</b> <span>Ver ticket</span>`;
+    drawTiles();
     paintIcons();
     cartEl.querySelectorAll<HTMLElement>('[data-inc]').forEach((b) => { b.onclick = () => add(cart[Number(b.dataset.inc)].p); });
     cartEl.querySelectorAll<HTMLElement>('[data-dec]').forEach((b) => {
@@ -201,8 +234,10 @@ export async function renderVender(ctx: Ctx, el: HTMLElement) {
     }
   };
 
+  bar.onclick = () => el.querySelector('#ticket')!.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
   await load();
   drawCart();
   void check();
-  q.focus();
+  if (window.matchMedia('(min-width: 761px)').matches) q.focus();
 }
