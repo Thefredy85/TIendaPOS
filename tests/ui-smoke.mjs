@@ -1146,6 +1146,7 @@ async function main() {
     await seed([product('MED-0001', '7501000000500', 'Amoxicilina 500', 80, 2)]);
     const token21 = (await call('login', { code: '1234' })).sessionToken;
     await call('pharmacy_set', { enabled: true }, token21);
+    await call('save_catalog', { kind: 'category', name: 'Bebidas' }, token21);
     const lots21 = async () => ((await call('data', {}, token21)).lots || []).filter((l) => l.sku === 'MED-0001');
     const lotQty21 = async (code) => (await lots21()).filter((l) => l.lot === code).reduce((a, l) => a + l.qty, 0);
     const dayOff = (n) => { const d = new Date(); d.setDate(d.getDate() + n); const p = (x) => String(x).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
