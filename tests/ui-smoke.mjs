@@ -1140,6 +1140,51 @@ async function main() {
     check((await stock('PAL-0001')) === 2 && (await stock('BID-0181')) === 1, '20) se cobra y descuenta exacto (Paleta 3 -> 2, Bida intacta en 1)', JSON.stringify([await stock('PAL-0001'), await stock('BID-0181')]));
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+    // v0.2.23: modo farmacia. Entrada con lote y caducidad desde la pantalla, venta que saca
+    // primero lo que no tiene lote y luego el lote que caduca antes, sin vender lo caducado.
+    console.log('\n21) Farmacia: lote y caducidad en la entrada, venta por caducidad y pantalla de Caducidades');
+    await seed([product('MED-0001', '7501000000500', 'Amoxicilina 500', 80, 2)]);
+    const token21 = (await call('login', { code: '1234' })).sessionToken;
+    await call('pharmacy_set', { enabled: true }, token21);
+    const lots21 = async () => ((await call('data', {}, token21)).lots || []).filter((l) => l.sku === 'MED-0001');
+    const lotQty21 = async (code) => (await lots21()).filter((l) => l.lot === code).reduce((a, l) => a + l.qty, 0);
+    const dayOff = (n) => { const d = new Date(); d.setDate(d.getDate() + n); const p = (x) => String(x).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(async () => { await loadData(); show('movements'); setMoveType('entrada_compra'); });
+    await page.waitForSelector('#view-movements:not(.hide)');
+    check(await page.locator('#moveLot').isVisible() && await page.locator('#moveExpiry').isVisible(), '21) con modo farmacia, la entrada pide lote y caducidad');
+    await page.selectOption('#moveCategory', 'Bebidas');
+    await page.waitForTimeout(200);
+    await page.selectOption('#moveSku', 'MED-0001');
+    await page.fill('#moveQty', '3');
+    await page.fill('#moveLot', 'a1');
+    await page.fill('#moveExpiry', dayOff(120));
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(900);
+    check((await stock('MED-0001')) === 5 && (await lotQty21('A1')) === 3, '21) la entrada suma a la existencia (2 -> 5) y crea el lote A1 con 3', JSON.stringify([await stock('MED-0001'), await lots21()]));
+    // un lote que ya caducó (llegó así o se quedó en el anaquel)
+    await call('movement', { sku: 'MED-0001', type: 'entrada_compra', quantity: 1, lot: 'VIEJO', expiry: dayOff(-2), reason: 'Compra' }, token21);
+    await page.evaluate(async () => { await loadData(); show('pos'); });
+    // se venden 3: salen las 2 sin lote y 1 del lote A1; el caducado no se toca
+    for (let i = 0; i < 3; i++) {
+      await scan('7501000000500');
+      if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn');
+    }
+    await pay(page);
+    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
+    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForTimeout(700);
+    check((await stock('MED-0001')) === 3, '21) la venta descuenta exacto (6 -> 3)', String(await stock('MED-0001')));
+    check((await lotQty21('A1')) === 2 && (await lotQty21('VIEJO')) === 1, '21) salió primero lo sin lote, luego A1; el lote caducado no se vendió', JSON.stringify(await lots21()));
+    await page.evaluate(async () => { await loadData(); show('expiry'); });
+    await page.waitForSelector('#view-expiry:not(.hide)');
+    const t21 = await page.locator('#expiryTable').innerText().catch(() => '');
+    check(/VIEJO/.test(t21) && /Caduc/.test(t21), '21) Caducidades muestra el lote caducado', t21.slice(0, 200));
+    check(errors.length === 0, '21) sin errores de JavaScript', errors.join(' | '));
+    await context.close();
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();
