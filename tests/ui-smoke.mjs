@@ -1089,8 +1089,37 @@ async function main() {
       await p.keyboard.press('Enter');
       await p.waitForTimeout(500);
       check((await p.locator('#cartList .cart-row').count()) === 1, '18) escanear el código agrega el producto en el celular');
-      await pay(p);
+      // v0.2.25: en el celular el encabezado es una fila delgada, la licencia es un punto y la barra de cobro queda fija abajo
+      await p.evaluate(() => window.placeLicenseBadge && placeLicenseBadge());
+      const mob = await p.evaluate(() => {
+        const h = document.querySelector('header').getBoundingClientRect();
+        const b = document.getElementById('licenseBadge');
+        const foot = document.querySelector('#view-pos .cart-foot');
+        const cb = document.getElementById('checkoutBtn').getBoundingClientRect();
+        return { h: h.height, inHead: !!(b && b.closest('header') && b.classList.contains('lic-dot')), bw: b ? b.getBoundingClientRect().width : 0,
+          fixed: getComputedStyle(foot).position === 'fixed', cbIn: cb.top >= 0 && cb.bottom <= innerHeight + 1, vh: innerHeight };
+      });
+      check(mob.h <= 80, '18) v0.2.25 el encabezado del celular es una sola fila delgada', String(mob.h));
+      check(mob.inHead && mob.bw <= 20, '18) v0.2.25 la licencia es un punto dentro del encabezado (no tapa el contenido)', JSON.stringify(mob));
+      check(mob.fixed && mob.cbIn, '18) v0.2.25 el total y "Cobrar" quedan fijos abajo, siempre a la vista', JSON.stringify(mob));
+      await p.click('#checkoutBtn');
+      await p.waitForSelector('#confirmPayBtn', { state: 'visible' });
+      const co = await p.evaluate(() => {
+        const t = document.getElementById('checkoutBigTotal').getBoundingClientRect();
+        const r = document.getElementById('paymentAmountInput').getBoundingClientRect();
+        const hb = document.querySelector('header').getBoundingClientRect().bottom;
+        return { ok: t.top >= hb - 1 && r.bottom <= innerHeight + 1, t: t.top, r: r.bottom, hb };
+      });
+      check(co.ok, '18) v0.2.25 al abrir el cobro se ven "Total a pagar" y "Recibido" sin desplazarse', JSON.stringify(co));
+      await p.click('#confirmPayBtn');
       await p.waitForFunction(() => !state.cart.length, null, { timeout: 8000 }).catch(() => {});
+      await p.waitForTimeout(300);
+      const ls = await p.evaluate(() => {
+        const b = document.getElementById('lastSaleBox').getBoundingClientRect();
+        const hb = document.querySelector('header').getBoundingClientRect().bottom;
+        return { ok: !document.getElementById('lastSaleBox').classList.contains('hide') && b.top >= hb - 2 && b.top < innerHeight / 2, top: b.top, hb };
+      });
+      check(ls.ok, '18) v0.2.25 al cobrar se ve el recuadro verde con el cambio', JSON.stringify(ls));
       const sales = await lanGet('/__test/sales');
       check(sales.length === 1 && sales[0].terminal === 'Celular' && sales[0].notes === 'Venta desde celular', '18) la venta queda en la base de la PC marcada "Celular"', JSON.stringify(sales.map((s) => [s.terminal, s.notes])));
       const agua = await lanGet('/__test/item', { store: 'products', id: 'BEB-0001' });
@@ -1447,6 +1476,11 @@ async function main() {
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
     // Inicio
     check(await page.evaluate(() => state.view === 'home'), '24) al entrar se ve Inicio');
+    {
+      // v0.2.25: en la PC nada cambia: menú lateral, licencia en la esquina y el total dentro del ticket
+      const pc = await page.evaluate(() => { window.placeLicenseBadge && placeLicenseBadge(); const b = document.getElementById('licenseBadge'); return { w: document.querySelector('header').getBoundingClientRect().width, body: !b || b.parentNode === document.body, foot: getComputedStyle(document.querySelector('#view-pos .cart-foot')).position }; });
+      check(pc.w <= 100 && pc.body && pc.foot !== 'fixed', '24) v0.2.25 la vista de PC queda igual (menú lateral, licencia en la esquina, total dentro del ticket)', JSON.stringify(pc));
+    }
     await page.waitForSelector('#homeSoldToday', { timeout: 4000 });
     const sold24 = await page.locator('#homeSoldToday').innerText();
     check(/\$25\.00/.test(sold24), '24) Inicio: "Vendido hoy" no suma la venta cancelada ($25.00)', sold24);
