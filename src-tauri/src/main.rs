@@ -452,6 +452,8 @@ fn normalize_base_settings(source: &Value) -> Value {
         "ticketAutoPrint": truthy_opt(g("ticketAutoPrint")),
         "ticketPreviewBeforePrint": not_false(g("ticketPreviewBeforePrint")),
         "ticketShowReceiptDialog": not_false(g("ticketShowReceiptDialog")),
+        // v0.2.24: la ventana "Venta cerrada" ya no sale salvo que se pida (antes: ticketShowReceiptDialog)
+        "closedSaleDialog": truthy_opt(g("closedSaleDialog")),
         "cashCutTitle": text_or("cashCutTitle", "Corte de caja"),
         "cashCutFooter": text_or("cashCutFooter", "Corte generado por el sistema"),
         "cashCutFontFamily": font_or("cashCutFontFamily", "Arial"),
@@ -2274,6 +2276,7 @@ fn checkout_core(conn: &Connection, seller: &str, payload: &Value, terminal: &st
     let short = stock_shortages(conn, &items);
     if !short.is_empty() { return Err(short_message(&short)); }
     let negative: Vec<Value> = vec![];
+    let mut made_moves: Vec<Value> = vec![];
     all_or_nothing(conn, || {
         // se revisa otra vez dentro de la misma operacion
         let short = stock_shortages(conn, &items);
@@ -2299,10 +2302,16 @@ fn checkout_core(conn: &Connection, seller: &str, payload: &Value, terminal: &st
             });
             if !lots.is_empty() { mov["lots"] = json!(lots); }
             create_item(conn, "moves", &mov_id, &mov)?;
+            made_moves.push(mov);
         }
         create_item(conn, "sales", &id, &sale)
     })?;
-    Ok(json!({"ok": true, "sale": sale, "negativeStock": negative}))
+    // v0.2.24: lo que cambio con esta venta (ya guardado), para que la pantalla se
+    // actualice sin volver a cargar todo: productos vendidos, sus movimientos y sus lotes.
+    let skus: Vec<String> = items.iter().map(|l| clean_text(l.get("sku"))).collect();
+    let products: Vec<Value> = skus.iter().filter_map(|k| get_item(conn, "products", k)).collect();
+    let lots: Vec<Value> = skus.iter().flat_map(|k| lots_all_of(conn, k)).filter(|l| num_of(l.get("qty")) > LOT_EPS).collect();
+    Ok(json!({"ok": true, "sale": sale, "negativeStock": negative, "products": products, "moves": made_moves, "lots": lots, "lotSkus": skus}))
 }
 
 fn op_cancel_sale(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
@@ -4913,6 +4922,52 @@ mod tests {
     }
 
     // ---------- metodo de descuento (prioridad del dueño) ----------
+
+    // v0.2.24: la pantalla ya no recarga todo despues de cobrar; usa lo que devuelve el cobro.
+    // Eso tiene que ser exactamente lo que quedo guardado.
+    #[test]
+    fn el_cobro_devuelve_la_existencia_y_los_movimientos_que_guardo() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "A1", "111", "Agua", 12.0, 10.0);
+        put(&conn, "B1", "222", "Refresco", 18.0, 5.0);
+        put(&conn, "C1", "333", "Pan", 9.0, 7.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        let r = dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"A1","qty":2},{"sku":"B1","qty":1},{"sku":"A1","qty":1}],"payments":{"Efectivo":54.0}}), &t, &conn, &mut s).unwrap();
+        let prods = r["products"].as_array().unwrap();
+        assert_eq!(prods.len(), 2, "solo los productos vendidos (lineas repetidas unidas)");
+        for p in prods {
+            let sku = clean_text(p.get("sku"));
+            assert_eq!(num_of(p.get("stock")), stock_of(&conn, &sku), "la existencia devuelta es la guardada ({})", sku);
+        }
+        assert_eq!(stock_of(&conn, "A1"), 7.0);
+        assert_eq!(stock_of(&conn, "B1"), 4.0);
+        assert_eq!(stock_of(&conn, "C1"), 7.0, "lo que no se vendio no se toca");
+        let moves = r["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2);
+        for m in moves {
+            let id = clean_text(m.get("id"));
+            assert_eq!(get_item(&conn, "moves", &id).unwrap(), *m, "el movimiento devuelto es el guardado");
+            assert_eq!(clean_text(m.get("reference")), "V1");
+        }
+        assert_eq!(r["sale"], get_item(&conn, "sales", "V1").unwrap());
+        // reintento con el mismo folio: no descuenta y no manda cambios (la pantalla recarga)
+        let again = dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"A1","qty":3}],"payments":{"Efectivo":36.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert!(again.get("products").is_none());
+        assert_eq!(stock_of(&conn, "A1"), 7.0);
+        // farmacia: devuelve los lotes que quedaron del producto vendido
+        dispatch("pharmacy_set", &json!({"enabled": true}), &t, &conn, &mut s).unwrap();
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"C1","quantity":3,"lot":"L1","expiry":day(60),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        let r2 = dispatch("checkout", &json!({"clientId":"V2","items":[{"sku":"C1","qty":8}],"payments":{"Efectivo":72.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "C1"), 2.0);
+        let lots = r2["lots"].as_array().unwrap();
+        assert_eq!(lots.len(), 1);
+        assert_eq!(num_of(lots[0].get("qty")), lot_qty(&conn, "C1", "L1"));
+        assert_eq!(lot_qty(&conn, "C1", "L1"), 2.0, "salio primero lo que no tenia lote");
+        // un cobro rechazado no devuelve nada y no mueve nada
+        assert!(dispatch("checkout", &json!({"clientId":"V3","items":[{"sku":"B1","qty":99}],"payments":{"Efectivo":1782.0}}), &t, &conn, &mut s).is_err());
+        assert_eq!(stock_of(&conn, "B1"), 4.0);
+    }
 
     #[test]
     fn el_cobro_descuenta_exacto_aunque_lleguen_lineas_repetidas_o_sin_existencia() {
