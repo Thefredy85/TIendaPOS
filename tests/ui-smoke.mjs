@@ -1585,6 +1585,101 @@ async function main() {
     check((await stock('BEB-0001')) === 7, '24) escanear no descuenta hasta cobrar');
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+
+    // 25) v0.2.26: acceso, temas, casilla de farmacia por licencia y pantallas rediseñadas (solo pantalla)
+    await call('__test_reset', {});
+    await seed();
+    const before25 = {};
+    for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); before25[sku] = [p.name, p.barcode, p.stock]; }
+    ({ page, errors, context } = await newPage(browser));
+    check(await page.locator('#authExitBtn').isVisible() && !(await page.locator('#authExitBtn').evaluate((b) => b.classList.contains('danger'))), '25) acceso: "Cerrar la aplicación" es un enlace discreto, no un botón rojo');
+    await page.click('[data-key="1"]'); await page.click('[data-key="2"]'); await page.click('[data-key="back"]');
+    check((await page.locator('#authCode').inputValue()) === '1', '25) acceso: ⌫ borra solo el último número');
+    await page.click('[data-key="clear"]');
+    check((await page.locator('#authCode').inputValue()) === '', '25) acceso: C limpia todo');
+    await login(page);
+    await openCash(page);
+    await page.evaluate(() => show('design'));
+    check((await page.locator('#view-design #logoutBtn').count()) === 0, '25) Configuración ya no tiene un segundo "Salir"');
+    // tema: sin licencia de farmacia la caja queda con Tienda
+    check(await page.evaluate(() => themeOf({ ...DEFAULT_SETTINGS, ...state.settings }) === 'tienda'), '25) sin farmacia en la licencia, el tema es Tienda');
+    await page.evaluate(() => show('personalization'));
+    await page.click('[data-design-tab="colors"]');
+    await page.click('#themePicker [data-theme="cafeteria"]');
+    check(/\$128\.50/.test(await page.locator('#themePreview').innerText()), '25) Apariencia: la vista previa se dibuja');
+    await page.click('#designForm button[type="submit"]').catch(() => page.evaluate(() => document.getElementById('designForm').requestSubmit()));
+    await page.waitForTimeout(500);
+    const set25 = await page.evaluate(async () => (await backend('data', {})).settings || {});
+    check(set25.theme === 'cafeteria' && set25.accent === '#9a3412', '25) elegir Cafetería guarda el tema y sus colores', JSON.stringify({ t: set25.theme, a: set25.accent }));
+    check(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === '#9a3412'), '25) el tema se aplica en toda la caja');
+    // Ventas: buscar, filtros y detalle del ticket
+    await page.evaluate(() => show('pos'));
+    await page.keyboard.type('111'); await page.keyboard.press('Enter');
+    await page.waitForFunction(() => state.cart.length > 0, null, { timeout: 4000 });
+    await pay(page);
+    await page.waitForTimeout(600);
+    await page.evaluate(() => show('sales'));
+    await page.click('[data-squick="0"]');
+    await page.waitForTimeout(300);
+    check(/Tickets\s*1/.test((await page.locator('#salesSummary').innerText()).replace(/\n/g, ' ')), '25) Ventas: "Hoy" muestra 1 ticket', await page.locator('#salesSummary').innerText());
+    await page.click('[data-sale-row]');
+    check(/Agua/.test(await page.locator('#saleDetail').innerText()) && (await page.locator('#saleDetail [data-sd-print]').count()) === 1, '25) Ventas: tocar un ticket muestra sus productos con Reimprimir');
+    await page.click('[data-spay="__cancel"]');
+    check((await page.locator('[data-sale-row]').count()) === 0, '25) Ventas: el filtro "Canceladas" no muestra ventas pagadas');
+    await page.click('[data-spay=""]');
+    const stock25 = await stock('BEB-0001');
+    check(stock25 === before25['BEB-0001'][2] - 1, '25) la venta descontó exacto 1 pieza', `${before25['BEB-0001'][2]} -> ${stock25}`);
+    // Reportes
+    await page.evaluate(() => show('reports'));
+    check((await page.locator('#reportMetrics .rmetric').count()) === 4, '25) Reportes: 4 tarjetas de resumen');
+    await page.fill('#reportSearch', 'agua');
+    await page.waitForTimeout(200);
+    check((await page.locator('#inventoryReport tbody tr').count()) === 1, '25) Reportes: el buscador filtra el inventario');
+    await page.check('#reportFull');
+    check(/IVA compra/i.test(await page.locator('#inventoryReport').innerText()), '25) Reportes: "Más columnas" muestra IVA');
+    await page.click('[data-rtab="range"]'); await page.click('[data-rquick="today"]');
+    check(/Total vendido/.test(await page.locator('#rangeReportResult').innerText()), '25) Reportes: "Hoy" genera el reporte por fecha');
+    // Usuarios: el PIN no se ve a simple vista
+    await page.evaluate(() => show('users'));
+    const users25 = await page.locator('#usersTable').innerText();
+    check(!/1234/.test(users25) && /••••/.test(users25), '25) Usuarios: el PIN se oculta');
+    await page.click('#userNewBtn');
+    check(await page.locator('#userDrawer').isVisible(), '25) Usuarios: "Nuevo usuario" abre el formulario');
+    await page.fill('#userDisplayName', 'Prueba 25'); await page.fill('#userPassword', '7725'); await page.selectOption('#userRole', 'cajero');
+    await page.click('#userForm button.green');
+    await page.waitForTimeout(600);
+    check(/Prueba 25/.test(await page.locator('#usersTable').innerText()), '25) Usuarios: se da de alta un usuario');
+    // Permisos: los interruptores guardan
+    await page.evaluate(() => show('permissions'));
+    await page.locator('[data-perm="cajero:counts"]').evaluate((el) => { el.checked = true; });
+    await page.click('#savePermissionsBtn');
+    await page.waitForTimeout(500);
+    check(await page.evaluate(() => !!state.rolePermissions?.cajero?.counts), '25) Permisos: el interruptor del cajero se guarda');
+    // Diagnóstico: resumen arriba, solo lectura
+    await page.evaluate(() => openDiagnostics());
+    await page.waitForSelector('#diagDialog[open]', { timeout: 5000 });
+    check(/por revisar|Todo en orden/.test(await page.locator('#diagBody .diag-summary').innerText()), '25) Diagnóstico: resumen arriba');
+    await page.click('#closeDiagBtn');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+    // Farmacia encendida por licencia: casilla con palomita y tema Farmacia si nunca eligió uno
+    await call('__test_reset', {});
+    await seed();
+    await call('__test_license', { days: 30, modules: ['farmacia'] });
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await page.waitForTimeout(300);
+    check(await page.evaluate(() => state.pharmacyLicense === true), '25) la caja sabe que la licencia trae farmacia');
+    check(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === '#0f766e'), '25) sin tema elegido y con farmacia en la licencia, se ve el tema Farmacia');
+    check(!(await page.evaluate(async () => ((await backend('data', {})).settings || {}).theme)), '25) ese tema no se guarda solo (lo guardado no cambia)');
+    await page.evaluate(() => show('expiry'));
+    await page.waitForTimeout(300);
+    const box25 = page.locator('#pharmacyToggle');
+    check((await box25.isChecked().catch(() => false)) && (await box25.isDisabled().catch(() => false)), '25) Caducidades: la casilla sale con palomita y bloqueada');
+    check(/Licencias \(panel\)/.test(await page.locator('#view-expiry').innerText()), '25) Caducidades: dice "Encendida desde Licencias (panel)"');
+    for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); check(p.name === before25[sku][0] && p.barcode === before25[sku][1] && p.stock === before25[sku][2], `25) ${sku}: nombre, código y existencia intactos`); }
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();

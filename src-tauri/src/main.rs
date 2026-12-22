@@ -419,6 +419,7 @@ fn normalize_base_settings(source: &Value) -> Value {
         let allowed = ["Arial", "Courier New", "Tahoma", "Verdana"];
         if allowed.contains(&s.as_str()) { s } else { fallback.to_string() }
     };
+    let theme = { let t = clean_text(g("theme")).to_lowercase(); if ["tienda", "farmacia", "cafeteria", "personalizado"].contains(&t.as_str()) { t } else { String::new() } };
     json!({
         "storeTitle": text_or("storeTitle", "Tienda de Conveniencia"),
         "storeSubtitle": text_or("storeSubtitle", "Venta, entradas, salidas, mermas, conteos y reportes"),
@@ -434,6 +435,8 @@ fn normalize_base_settings(source: &Value) -> Value {
         "bg": color_or(g("bg"), "#f2f4f1"),
         "panel": color_or(g("panel"), "#fffefb"),
         "soft": color_or(g("soft"), "#f8f1e7"),
+        // v0.2.26: tema de color elegido (vacio = la caja nunca eligio; la pantalla decide segun la licencia)
+        "theme": theme,
         "confirmPayLabel": text_or("confirmPayLabel", "Cobrar"),
         "ticketTitle": text_or("ticketTitle", "Ticket de venta"),
         "ticketFooter": text_or("ticketFooter", "Gracias por su compra"),
@@ -1226,6 +1229,7 @@ fn op_data(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &s
         "summary": {"wasteMonth": waste_month},
         "pharmacy": pharmacy_enabled(conn),
         "pharmacyLocal": get_item(conn, "pharmacy", "mode").map(|m| truthy_opt(m.get("enabled"))).unwrap_or(false),
+        "pharmacyLicense": license_modules(conn).iter().any(|m| m == "farmacia"),
         "lots": all_lots_with_stock(conn),
         "today": local_today()
     }))
@@ -4808,6 +4812,11 @@ mod tests {
         assert_eq!(n["saleTitle"], "Ticket de venta");
         assert_eq!(n["cutZTitle"], "Corte de caja · Corte Z");
         // y lo que se guarda desde la pestaña nueva se respeta
+        // v0.2.26: el tema elegido se guarda; vacio si nunca se eligio o si no es uno conocido
+        assert_eq!(n["theme"], "");
+        assert_eq!(normalize_settings(&json!({"theme":"Farmacia"}))["theme"], "farmacia");
+        assert_eq!(normalize_settings(&json!({"theme":"cafeteria"}))["theme"], "cafeteria");
+        assert_eq!(normalize_settings(&json!({"theme":"<script>"}))["theme"], "");
         let m = normalize_settings(&json!({"printPaperWidth":"80","printCompact":false,"saleShowIva":false,"cutXShowIva":true,"cutZFooter":"Firma del encargado","printFontSize":9}));
         assert_eq!(m["printPaperWidth"], "80");
         assert_eq!(m["printCompact"], false);
@@ -5677,6 +5686,11 @@ mod tests {
         let st = dispatch("pharmacy_status", &json!({}), &t, &conn, &mut s).unwrap();
         assert_eq!(st["enabled"], true);
         assert_eq!(st["local"], false, "no se prendio a mano en la caja");
+        // v0.2.26: la pantalla sabe que la enciende la licencia (casilla con palomita y tema Farmacia)
+        let d = dispatch("data", &json!({}), &t, &conn, &mut s).unwrap();
+        assert_eq!(d["pharmacy"], true);
+        assert_eq!(d["pharmacyLicense"], true);
+        assert_eq!(d["pharmacyLocal"], false);
         // el administrador de la caja no lo apaga mientras la licencia lo traiga
         dispatch("pharmacy_set", &json!({"enabled": false}), &t, &conn, &mut s).unwrap();
         assert!(pharmacy_enabled(&conn));
@@ -5897,6 +5911,7 @@ mod tests {
                     let d = num_of(payload.get("days")) as i64;
                     let mut l = lic(today() + days(d), truthy_opt(payload.get("enforce")));
                     if let Some(mv) = payload.get("minVersion") { l["min_version"] = mv.clone(); }
+                    if let Some(m) = payload.get("modules") { l["modules"] = m.clone(); }
                     give(&conn, &l);
                     license_status(&conn)
                 }
