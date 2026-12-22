@@ -5591,6 +5591,58 @@ mod tests {
     fn days(n: i64) -> chrono::Duration { chrono::Duration::days(n) }
     fn state_of(conn: &Connection) -> String { clean_text(license_status_at(conn, Utc::now(), "0.2.14").get("state")) }
 
+    // v0.2.23 + migracion 20261222000000: el superadmin enciende "farmacia" en Licencias y la
+    // caja lo recibe en su licencia firmada (pos_license manda "modules").
+    #[test]
+    fn farmacia_se_enciende_y_se_apaga_con_la_licencia() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "MED-1", "750", "Paracetamol 500", 30.0, 0.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        // licencia de antes (sin "modules") y licencia con la lista vacia: apagado
+        give(&conn, &lic(today() + days(20), false));
+        assert!(!pharmacy_enabled(&conn));
+        let mut l = lic(today() + days(20), false);
+        l["modules"] = json!([]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        // una licencia alterada (sin firma valida) no enciende nada
+        let mut fake = l.clone();
+        fake["modules"] = json!(["farmacia"]);
+        let (_, sig_vieja) = signed(&l);
+        assert!(store_signed_license(&conn, &fake.to_string(), &sig_vieja).is_err());
+        assert!(!pharmacy_enabled(&conn));
+        // un modulo que la caja no conoce no enciende farmacia
+        l["modules"] = json!(["otro"]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        // encendido desde el panel
+        l["modules"] = json!(["Farmacia"]);
+        give(&conn, &l);
+        assert!(pharmacy_enabled(&conn), "se reconoce sin importar mayusculas");
+        let st = dispatch("pharmacy_status", &json!({}), &t, &conn, &mut s).unwrap();
+        assert_eq!(st["enabled"], true);
+        assert_eq!(st["local"], false, "no se prendio a mano en la caja");
+        // el administrador de la caja no lo apaga mientras la licencia lo traiga
+        dispatch("pharmacy_set", &json!({"enabled": false}), &t, &conn, &mut s).unwrap();
+        assert!(pharmacy_enabled(&conn));
+        // con el modulo encendido las entradas guardan lote y caducidad, y la existencia sube exacto
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":2,"lot":"V1","expiry":day(-1),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "V1"), 2.0);
+        // apagado desde el panel: ya no pide lote, pero los lotes se quedan y lo caducado sigue sin venderse
+        l["modules"] = json!([]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        assert_eq!(lot_qty(&conn, "MED-1", "V1"), 2.0, "apagar no borra lotes");
+        let err = dispatch("checkout", &json!({"clientId":"VF1","items":[{"sku":"MED-1","qty":1}],"payments":{"Efectivo":30.0}}), &t, &conn, &mut s).unwrap_err();
+        assert!(err.starts_with("CADUCADO:"), "{}", err);
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0, "el rechazo no mueve la existencia");
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"lot":"X9","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 3.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "X9"), 0.0, "apagado, la entrada no crea lote");
+        lots_invariant(&conn, "MED-1");
+    }
+
     #[test]
     fn la_licencia_avisa_3_dias_antes_y_solo_bloquea_con_el_bloqueo_encendido() {
         let (conn, mut s, t) = fresh();

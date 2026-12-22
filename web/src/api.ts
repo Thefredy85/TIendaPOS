@@ -158,6 +158,8 @@ export function watchBusiness(businessId: string, onChange: (table: string) => v
 export interface License {
   business_id: string; cut_day: number; monthly_amount: number; paid_until: string;
   enforce: boolean; notes: string | null; updated_at: string;
+  // módulos encendidos ("farmacia"). undefined = la base todavía no tiene la columna (migración 20261222000000)
+  modules?: string[];
 }
 export interface LicensePayment {
   id: string; business_id: string; paid_at: string; amount: number; method: string | null;
@@ -167,7 +169,10 @@ export interface AppPolicy { min_version: string | null; min_version_set_at: str
 
 export async function listLicenses(): Promise<License[]> {
   const rows = check(await sb.from('licenses').select('business_id, cut_day, monthly_amount, paid_until, enforce, notes, updated_at'));
-  return rows.map((r) => ({ ...r, monthly_amount: n(r.monthly_amount) ?? 0 })) as License[];
+  // Los módulos se piden aparte: si la migración aún no está aplicada, Licencias sigue funcionando sin ellos.
+  const mods = await sb.from('licenses').select('business_id, modules');
+  const byBiz = new Map<string, string[]>(mods.error ? [] : (mods.data ?? []).map((m) => [m.business_id as string, (m.modules as string[] | null) ?? []]));
+  return rows.map((r) => ({ ...r, monthly_amount: n(r.monthly_amount) ?? 0, modules: mods.error ? undefined : byBiz.get(r.business_id) ?? [] })) as License[];
 }
 
 export async function listPayments(businessId: string): Promise<LicensePayment[]> {
@@ -189,6 +194,9 @@ export async function licRegisterPayment(businessId: string, amount: number, met
 }
 export async function licSetEnforce(businessId: string, enforce: boolean) {
   return check(await sb.rpc('lic_set_enforce', { p_business_id: businessId, p_enforce: enforce }));
+}
+export async function licSetModules(businessId: string, modules: string[]): Promise<string[]> {
+  return check(await sb.rpc('lic_set_modules', { p_business_id: businessId, p_modules: modules }));
 }
 export async function licUnlockCode(businessId: string): Promise<{ code: string; day: string; days: number }> {
   return check(await sb.rpc('lic_unlock_code', { p_business_id: businessId }));
