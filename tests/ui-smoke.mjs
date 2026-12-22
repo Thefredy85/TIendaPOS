@@ -103,10 +103,9 @@ async function openCash(page) {
 }
 
 async function tapProduct(page, sku) {
+  // v0.2.23: los productos se ven en la misma pantalla de venta (ya no hay ventana aparte)
   await page.click('[data-cat="Bebidas"]');
-  await page.waitForSelector('#productDialog[open]');
   await page.click(`#productGrid [data-add="${sku}"]`);
-  await page.waitForFunction(() => !document.getElementById('productDialog').open, null, { timeout: 4000 }).catch(() => {});
 }
 
 const cartRows = (page) => page.locator('#cartList .cart-row').count();
@@ -252,7 +251,6 @@ async function main() {
       await page.click(`[data-cat="${p.category}"]`);
       await page.waitForTimeout(300);
       const n = await page.locator(`#productGrid [data-add="${p.sku}"]`).count();
-      await page.keyboard.press('Escape');
       return n > 0;
     };
 
@@ -1140,6 +1138,53 @@ async function main() {
     check((await stock('PAL-0001')) === 2 && (await stock('BID-0181')) === 1, '20) se cobra y descuenta exacto (Paleta 3 -> 2, Bida intacta en 1)', JSON.stringify([await stock('PAL-0001'), await stock('BID-0181')]));
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
+
+    console.log('\n22) Diseño C: productos a la vista en la venta, sin ventana aparte');
+    {
+      const many = [];
+      for (let i = 1; i <= 130; i++) many.push({ ...product(`MAS-${String(i).padStart(3, '0')}`, `75099${String(i).padStart(8, '0')}`, `Producto ${String(i).padStart(3, '0')}`, 10, 5), category: 'Abarrotes' });
+      await seed(many);
+      const t22 = (await call('login', { code: '1234' })).sessionToken;
+      // una caja que guardó los colores de antes tal cual: se ve el diseño nuevo; uno personalizado se respeta
+      await call('save_settings', { accent: '#125f56', accent2: '#cf7f2a', danger: '#aa0000' }, t22);
+      const before22 = await call('data', {}, t22);
+      ({ page, errors, context } = await newPage(browser));
+      await login(page);
+      await openCash(page).catch(() => {});
+      await page.waitForTimeout(400);
+      const css22 = await page.evaluate(() => ['--accent', '--danger'].map((v) => document.documentElement.style.getPropertyValue(v).trim().toLowerCase()));
+      check(css22[0] === '#2563eb', '22) el color de antes guardado tal cual se muestra con el azul nuevo', css22[0]);
+      check(css22[1] === '#aa0000', '22) un color personalizado se respeta', css22[1]);
+      check((await page.locator('#productDialog').count()) === 0, '22) ya no existe la ventana de productos');
+      check((await page.locator('#categoryGrid [data-cat=""]').count()) === 1, '22) hay pestaña "Todos"');
+      const visible22 = await page.locator('#productGrid [data-add]').count();
+      check(visible22 === 120 && (await page.locator('#productGrid [data-grid-more]').count()) === 1, '22) "Todos" muestra 120 productos y el botón "Mostrar más"', String(visible22));
+      await page.click('#productGrid [data-grid-more]');
+      check((await page.locator('#productGrid [data-add]').count()) === 133, '22) "Mostrar más" enseña el resto (133)');
+      await page.click('[data-cat="Bebidas"]');
+      check((await page.locator('#productGrid [data-add]').count()) === 3, '22) la pestaña Bebidas filtra (Agua, Refresco y Granel)');
+      await page.click('#productGrid [data-add="BEB-0001"]');
+      await page.click('#productGrid [data-add="BEB-0001"]');
+      check((await cartRows(page)) === 1 && /2/.test(await page.locator('#cartList .cart-row').first().innerText()), '22) tocar dos veces la tarjeta suma 2 piezas al ticket');
+      check(/8 pz/.test(await page.locator('#productGrid [data-add="BEB-0001"]').innerText()), '22) la tarjeta muestra la existencia que queda (10 - 2 = 8)');
+      check(/2 artículos/.test(await page.locator('#cartCount').innerText()), '22) el ticket dice cuántos artículos lleva');
+      await page.fill('#saleSearchInput', 'refresco');
+      await page.dispatchEvent('#saleSearchInput', 'input');
+      await page.waitForTimeout(300);
+      check(await page.locator('#saleSearchResults [data-add="P1759000000000ABC"]').isVisible() && !(await page.locator('#productGrid').isVisible()), '22) al buscar se ven los resultados en lugar de la cuadrícula');
+      await page.fill('#saleSearchInput', '');
+      await page.dispatchEvent('#saleSearchInput', 'input');
+      await pay(page);
+      await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
+      await page.click('#closeReceiptBtn').catch(() => {});
+      await page.waitForTimeout(500);
+      check((await stock('BEB-0001')) === 8 && (await stock('P1759000000000ABC')) === 5 && (await stock('MAS-001')) === 5, '22) el cobro descuenta exacto (Agua 10 -> 8) y lo demás queda igual');
+      const after22 = await call('data', {}, t22);
+      const same22 = before22.products.every((p) => { const q = after22.products.find((x) => x.sku === p.sku); return q && q.name === p.name && q.barcode === p.barcode && (p.sku === 'BEB-0001' || q.stock === p.stock); });
+      check(same22 && after22.products.length === before22.products.length, '22) nombres, códigos y existencias de lo que ya había quedan intactos');
+      check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+      await context.close();
+    }
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.kill();
