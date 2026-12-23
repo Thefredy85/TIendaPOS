@@ -1569,6 +1569,24 @@ fn op_delete_catalog(conn: &Connection, sessions: &mut HashMap<String, Session>,
     Ok(json!({"ok": true}))
 }
 
+// v0.2.27: "¿Lleva caducidad?" de un producto (farmacia): "si", "no" o "" (sin definir).
+fn clean_expiry_mode(v: Option<&Value>) -> String {
+    let t = fold_text(&clean_text(v));
+    if t == "si" || t == "true" { "si".into() } else if t == "no" || t == "false" { "no".into() } else { String::new() }
+}
+
+fn fold_text(t: &str) -> String {
+    t.trim().to_lowercase().chars().map(|c| match c { 'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'ü' => 'u', _ => c }).collect()
+}
+
+// v0.2.27: un producto que lleva caducidad entra con lote y caducidad (en farmacia).
+fn require_lot_and_expiry(name: &str, lot: &str, expiry: &str) -> Result<(), String> {
+    if expiry.is_empty() || lot.is_empty() {
+        return Err(format!("LOTE_REQUERIDO: \"{}\" lleva caducidad: escribe el lote (o S/L si la caja no trae) y la fecha de caducidad.", name));
+    }
+    Ok(())
+}
+
 fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
     let user = current_user(true, conn, sessions, token)?.unwrap();
     assert_permission(conn, &user, "products")?;
@@ -1631,6 +1649,10 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
     let (cost_iva, cost_wo) = iva_parts(cost);
     let (price_iva, price_wo) = iva_parts(price);
     let stock = if let Some(e) = &existing { num_of(e.get("stock")) } else { num_of(rec.get("stock")) };
+    // v0.2.27: si la pantalla no los manda, un producto existente conserva los suyos
+    let keep = |key: &str| -> Option<Value> { if rec.get(key).is_some() { rec.get(key).cloned() } else { existing.as_ref().and_then(|e| e.get(key).cloned()) } };
+    let expiry_mode = clean_expiry_mode(keep("expiryMode").as_ref());
+    let ingredient: String = clean_text(keep("ingredient").as_ref()).chars().take(120).collect();
     let record = json!({
         "sku": sku,
         "barcode": barcode,
@@ -1644,7 +1666,8 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
         "costWithoutIva": cost_wo, "priceWithoutIva": price_wo,
         "stock": stock, "minStock": num_of(rec.get("minStock")),
         "description": clean_text(rec.get("description")),
-        "active": not_false(rec.get("active"))
+        "active": not_false(rec.get("active")),
+        "expiryMode": expiry_mode, "ingredient": ingredient
     });
     if let Some(e) = &existing {
         let existing_sku = clean_text(e.get("sku"));
@@ -1659,8 +1682,14 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
         // alta: la existencia inicial deja su movimiento (quien y cuanto), todo junto o nada
         let initial = num_of(record.get("stock"));
         if initial < 0.0 { return Err("La existencia inicial no puede ser negativa".into()); }
+        // v0.2.27: en farmacia, un producto que lleva caducidad entra con su lote desde el alta
+        let lot_code = clean_lot_code(&clean_text(rec.get("lot")))?;
+        let expiry = clean_expiry(&clean_text(rec.get("expiry")))?;
+        let initial_lot = pharmacy_enabled(conn) && expiry_mode == "si" && initial > 0.0;
+        if initial_lot { require_lot_and_expiry(&clean_text(record.get("name")), &lot_code, &expiry)?; }
         all_or_nothing(conn, || {
             create_item(conn, "products", &sku, &record)?;
+            if initial_lot { lots_put(conn, &record, &lot_code, &expiry, initial)?; }
             // v0.2.19: toda alta queda registrada (con o sin existencia inicial)
             let reason = if initial > 0.0 { "Alta de producto con existencia inicial" } else { "Alta de producto" };
             record_product_move(conn, "alta_producto", &record, 0.0, initial, &user, reason)
@@ -1964,7 +1993,17 @@ fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token
     let lot_code = clean_lot_code(&clean_text(payload.get("lot")))?;
     let expiry = clean_expiry(&clean_text(payload.get("expiry")))?;
     let prefer_lot = clean_text(payload.get("lotId"));
-    let with_lot = qty > 0.0 && (!lot_code.is_empty() || !expiry.is_empty()) && pharmacy_enabled(conn);
+    // v0.2.27: "¿Lleva caducidad?" se contesta en la primera entrada y queda en el producto;
+    // si lleva, la entrada necesita lote y caducidad.
+    let pharmacy = pharmacy_enabled(conn);
+    let saved_mode = clean_expiry_mode(product.get("expiryMode"));
+    let answer = clean_expiry_mode(payload.get("expiryMode"));
+    let set_mode = pharmacy && qty > 0.0 && saved_mode.is_empty() && !answer.is_empty();
+    let mode_now = if saved_mode.is_empty() { answer.clone() } else { saved_mode.clone() };
+    if pharmacy && qty > 0.0 && mode_now == "si" {
+        require_lot_and_expiry(&clean_text(product.get("name")), &lot_code, &expiry)?;
+    }
+    let with_lot = qty > 0.0 && (!lot_code.is_empty() || !expiry.is_empty()) && pharmacy;
     let name = clean_text(product.get("name"));
     let cost = num_of(product.get("cost"));
     let id = format!("MOV-{}-{}", now_millis(), random_suffix());
@@ -1983,7 +2022,8 @@ fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token
             lots_take(conn, &product, -qty, &prefer_lot, true)?
         } else { vec![] };
         if !lots.is_empty() { rec["lots"] = json!(lots); }
-        patch_item(conn, "products", &sku, &json!({"stock": after}))?;
+        if set_mode { patch_item(conn, "products", &sku, &json!({"stock": after, "expiryMode": answer.clone()}))?; }
+        else { patch_item(conn, "products", &sku, &json!({"stock": after}))?; }
         lots_check(conn, &sku, &name, after)?;
         create_item(conn, "moves", &id, &rec)
     })?;
@@ -2160,7 +2200,7 @@ fn record_product_note(conn: &Connection, mtype: &str, product: &Value, before: 
 // No incluye la existencia (esa solo cambia por movimientos) ni activo/inactivo.
 fn product_changes(old: &Value, new: &Value) -> String {
     let mut out: Vec<String> = vec![];
-    for (key, label) in [("name", "Nombre"), ("barcode", "Código"), ("category", "Categoría"), ("presentation", "Presentación"), ("unit", "Unidad"), ("supplier", "Proveedor"), ("description", "Descripción")] {
+    for (key, label) in [("name", "Nombre"), ("barcode", "Código"), ("category", "Categoría"), ("presentation", "Presentación"), ("unit", "Unidad"), ("supplier", "Proveedor"), ("description", "Descripción"), ("ingredient", "Ingrediente activo"), ("expiryMode", "Lleva caducidad")] {
         let (a, b) = (clean_text(old.get(key)), clean_text(new.get(key)));
         if a != b { out.push(format!("{}: \"{}\" → \"{}\"", label, a, b)); }
     }
@@ -3953,6 +3993,77 @@ mod tests {
         dispatch("pharmacy_set", &json!({"enabled": true}), &t, &conn, &mut s).unwrap();
         dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
         (conn, s, t)
+    }
+
+    // v0.2.27: "¿Lleva caducidad?" se guarda en el producto; si lleva, la entrada exige lote y caducidad
+    #[test]
+    fn lleva_caducidad_exige_lote_y_caducidad() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Ibuprofeno 400", 40.0, 2.0);
+        let before = get_item(&conn, "products", "MED-1").unwrap();
+        // primera entrada: contesta "Sí" pero sin lote -> no se guarda nada
+        let e = dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"expiryMode":"si","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0);
+        assert_eq!(clean_text(get_item(&conn, "products", "MED-1").unwrap().get("expiryMode")), "", "si falla, tampoco se guarda la respuesta");
+        // con lote S/L y fecha entra y la respuesta queda en el producto
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"expiryMode":"Sí","lot":"s/l","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        let p = get_item(&conn, "products", "MED-1").unwrap();
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, "MED-1"), 7.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "S/L"), 5.0);
+        for k in ["name", "barcode", "price", "cost", "category"] { assert_eq!(p.get(k), before.get(k), "{} intacto", k); }
+        // siguientes entradas: ya no se contesta, pero sigue pidiendo lote
+        let e = dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"lot":"A1","reason":"Compra"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        // la respuesta no se puede cambiar desde una entrada
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"expiryMode":"no","lot":"A1","expiry":day(30),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", "MED-1").unwrap().get("expiryMode")), "si");
+        // salidas y mermas no piden lote
+        dispatch("movement", &json!({"type":"merma","sku":"MED-1","quantity":1,"reason":"Roto"}), &t, &conn, &mut s).unwrap();
+        lots_invariant(&conn, "MED-1");
+        // "No": entra sin lote, como siempre
+        put(&conn, "GAS-1", "751", "Gasas", 10.0, 0.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"GAS-1","quantity":4,"expiryMode":"no","reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", "GAS-1").unwrap().get("expiryMode")), "no");
+        assert!(lots_all_of(&conn, "GAS-1").is_empty());
+        // un producto sin contestar (como los de antes) entra igual que siempre
+        put(&conn, "OLD-1", "752", "Algodón", 12.0, 1.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"OLD-1","quantity":2,"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "OLD-1"), 3.0);
+    }
+
+    #[test]
+    fn alta_con_caducidad_e_ingrediente() {
+        let (conn, mut s, t) = farmacia();
+        let rec = |extra: Value| { let mut r = json!({"barcode":"7501","name":"Paracetamol 500","category":"General","price":30,"cost":12,"stock":10,"minStock":2,"expiryMode":"si","ingredient":"Paracetamol"}); for (k, v) in extra.as_object().unwrap() { r[k] = v.clone(); } r };
+        let e = dispatch("save_product", &json!({"record": rec(json!({})), "mode":"new"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        assert!(list_items(&conn, "products").is_empty(), "si falta el lote no se da de alta nada");
+        let r = dispatch("save_product", &json!({"record": rec(json!({"lot":"L77","expiry":day(300)})), "mode":"new"}), &t, &conn, &mut s).unwrap();
+        let sku = clean_text(r["product"].get("sku"));
+        let p = get_item(&conn, "products", &sku).unwrap();
+        assert_eq!(clean_text(p.get("ingredient")), "Paracetamol");
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, &sku), 10.0);
+        assert_eq!(lot_qty(&conn, &sku, "L77"), 10.0);
+        lots_invariant(&conn, &sku);
+        // en 0 solo se guarda la respuesta (el lote se pide en la primera entrada)
+        dispatch("save_product", &json!({"record": rec(json!({"barcode":"7502","name":"Naproxeno","stock":0})), "mode":"new"}), &t, &conn, &mut s).unwrap();
+        // editar sin mandar los campos nuevos los conserva; mandarlos los cambia y queda anotado
+        dispatch("save_product", &json!({"record": {"barcode":"7501","name":"Paracetamol 500","category":"General","price":31,"cost":12,"minStock":2}, "editingSku": sku, "mode":"edit"}), &t, &conn, &mut s).unwrap();
+        let p = get_item(&conn, "products", &sku).unwrap();
+        assert_eq!(clean_text(p.get("ingredient")), "Paracetamol");
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, &sku), 10.0, "editar nunca cambia la existencia");
+        dispatch("save_product", &json!({"record": {"barcode":"7501","name":"Paracetamol 500","category":"General","price":31,"cost":12,"minStock":2,"ingredient":"Acetaminofén","expiryMode":""}, "editingSku": sku, "mode":"edit"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", &sku).unwrap().get("ingredient")), "Acetaminofén");
+        let ed = list_items(&conn, "moves").into_iter().filter(|m| clean_text(m.get("type")) == "edicion_producto").last().unwrap();
+        assert!(clean_text(ed.get("notes")).contains("Ingrediente activo"), "{}", clean_text(ed.get("notes")));
+        // sin el modo farmacia, "lleva caducidad" no pide lote
+        let (conn2, mut s2, t2) = fresh();
+        dispatch("save_product", &json!({"record": rec(json!({})), "mode":"new"}), &t2, &conn2, &mut s2).unwrap();
+        assert_eq!(list_items(&conn2, "products").len(), 1);
     }
 
     #[test]

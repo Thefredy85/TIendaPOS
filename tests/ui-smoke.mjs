@@ -1219,7 +1219,13 @@ async function main() {
     await page.fill('#moveScan', await page.evaluate(() => state.products.find((p) => p.sku === 'MED-0001')?.barcode || 'MED-0001'));
     await page.press('#moveScan', 'Enter');
     await page.waitForFunction(() => document.getElementById('moveSku').value === 'MED-0001', null, { timeout: 4000 });
+    // v0.2.27: un producto que aún no dice si lleva caducidad pregunta primero (una sola vez)
+    check(await page.locator('#moveExpiryAsk').isVisible(), '21) v0.2.27 la primera entrada pregunta "¿lleva caducidad?"');
     await page.fill('#moveQty', '3');
+    await page.click('[data-move-exp="si"]');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(400);
+    check((await stock('MED-0001')) === 2, '21) v0.2.27 con "Sí" y sin lote ni caducidad no se guarda la entrada');
     await page.fill('#moveLot', 'a1');
     await page.fill('#moveExpiry', dayOff(120));
     await page.click('#movementForm button.green:not([data-move])');
@@ -1678,6 +1684,149 @@ async function main() {
     check((await box25.isChecked().catch(() => false)) && (await box25.isDisabled().catch(() => false)), '25) Caducidades: la casilla sale con palomita y bloqueada');
     check(/Licencias \(panel\)/.test(await page.locator('#view-expiry').innerText()), '25) Caducidades: dice "Encendida desde Licencias (panel)"');
     for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); check(p.name === before25[sku][0] && p.barcode === before25[sku][1] && p.stock === before25[sku][2], `25) ${sku}: nombre, código y existencia intactos`); }
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // 26) v0.2.27: secciones abiertas, borradores y farmacia (lleva caducidad, ingrediente, equivalentes)
+    console.log('\n26) v0.2.27: secciones abiertas, borradores y farmacia');
+    await seed();
+    const snap26 = async () => { const o = {}; for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); o[sku] = [p.name, p.barcode, p.stock]; } return o; };
+    const before26 = await snap26();
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(() => { show('products'); openNewProduct(); });
+    check(await page.locator('#presentationInput').isVisible() && await page.locator('#descriptionInput').isVisible() && (await page.locator('details#productMore').count()) === 0, '26) Productos: "Más datos" se ve completo, sin desplegar');
+    check(await page.locator('#productPharma').isHidden(), '26) sin modo farmacia no aparece nada de farmacia en el producto');
+    // borrador de un producto nuevo
+    await page.fill('#barcodeInput', '990026');
+    await page.fill('#nameInput', 'Borrador 26');
+    await page.fill('#priceInput', '15');
+    await page.fill('#stockInput', '4');
+    await page.evaluate(() => { const c = [...document.getElementById('categoryInput').options].find((o) => o.value); document.getElementById('categoryInput').value = c.value; document.getElementById('categoryInput').dispatchEvent(new Event('change', { bubbles: true })); });
+    await page.evaluate(() => show('pos'));
+    await page.waitForTimeout(200);
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#nameInput').inputValue()) === 'Borrador 26' && await page.locator('#draftBanner').isVisible(), '26) salir a cobrar y volver: el producto nuevo sigue ahí como borrador');
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Borrador 26'))), '26) el borrador no da de alta nada solo');
+    await page.reload();
+    await login(page);
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#nameInput').inputValue()) === 'Borrador 26' && (await page.locator('#stockInput').inputValue()) === '4', '26) el borrador aguanta cerrar y abrir la app');
+    await page.click('#productForm button.green');
+    await page.waitForFunction(() => state.products.some((p) => p.name === 'Borrador 26'), null, { timeout: 5000 }).catch(() => {});
+    const b26 = await page.evaluate(() => state.products.find((p) => p.name === 'Borrador 26'));
+    check(!!b26 && b26.stock === 4 && b26.barcode === '990026', '26) al guardar el borrador se da de alta con su existencia (4)');
+    check(await page.evaluate(() => localStorage.getItem('tp_product_draft_v1') === null), '26) al guardar, el borrador se borra');
+    // una edición NO se guarda al salir (regla de la v0.2.12)
+    await page.evaluate(() => editProduct('BEB-0001'));
+    await page.fill('#nameInput', 'Cambio 26 sin guardar');
+    await page.evaluate(() => show('pos'));
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(200);
+    check(!(await page.locator('#editingSku').inputValue()) && (await page.locator('#nameInput').inputValue()) !== 'Cambio 26 sin guardar' && (await call('__test_get_product', { sku: 'BEB-0001' })).name === 'Agua', '26) una edición sin guardar se cancela al salir y no cambia el producto');
+    await page.evaluate(() => openNewProduct());
+    check(!(await page.locator('#nameInput').inputValue()) && !(await page.locator('#editingSku').inputValue()), '26) Editar → salir → Nuevo producto abre vacío (no pisa a otro)');
+    await page.evaluate(() => closeProductForm());
+    // Entradas y salidas: lista abierta y borrador
+    await page.evaluate(() => { show('movements'); setMoveType('entrada_compra'); });
+    check(await page.locator('#moveSku').isVisible() && (await page.locator('details#movePickList').count()) === 0, '26) Entradas: "Elegir de la lista por categoría" se ve sin desplegar');
+    await page.evaluate(() => selectMoveProduct('BEB-0001'));
+    check(await page.locator('#moveExpiryAsk').isHidden(), '26) sin modo farmacia no se pregunta por caducidad');
+    await page.fill('#moveQty', '2');
+    await page.evaluate(() => show('pos'));
+    await page.reload();
+    await login(page);
+    await page.evaluate(() => show('movements'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#moveSku').inputValue()) === 'BEB-0001' && (await page.locator('#moveQty').inputValue()) === '2', '26) Entradas: lo que estabas registrando sigue ahí después de salir y reabrir');
+    check((await stock('BEB-0001')) === 10, '26) el borrador de la entrada no mueve la existencia');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(700);
+    check((await stock('BEB-0001')) === 12 && await page.evaluate(() => localStorage.getItem('tp_move_draft_v1') === null), '26) al guardar entra exacto (10 → 12) y el borrador se borra');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // farmacia
+    await seed([
+      { ...product('EQ-0001', '7501000026001', 'Tempra 500', 0, 0), category: 'Analgésicos', price: 58, ingredient: 'Paracetamol' },
+      { ...product('EQ-0002', '7501000026002', 'Paracetamol genérico', 22, 3), category: 'Analgésicos', ingredient: 'paracetamol ' },
+      { ...product('EQ-0003', '7501000026003', 'Gasas', 30, 2), category: 'Curación' },
+    ]);
+    const before26b = await snap26();
+    const t26 = (await call('login', { code: '1234' })).sessionToken;
+    await call('pharmacy_set', { enabled: true }, t26);
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(() => { window.__TAURI__.shell = { open: (u) => { window.__opened = u; } }; show('products'); openNewProduct(); });
+    check(await page.locator('#productPharma').isVisible(), '26) con farmacia el producto muestra "¿Lleva caducidad?" e ingrediente');
+    await page.fill('#barcodeInput', '7501000026010');
+    await page.fill('#nameInput', 'Paracetamol 750');
+    await page.fill('#priceInput', '40');
+    await page.fill('#stockInput', '5');
+    await page.fill('#ingredientInput', 'Paracetamol');
+    await page.evaluate(() => { document.getElementById('categoryInput').value = [...document.getElementById('categoryInput').options].find((o) => o.value).value; });
+    await page.click('#productForm button.green');
+    await page.waitForTimeout(400);
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Paracetamol 750'))), '26) sin contestar "¿Lleva caducidad?" no se da de alta');
+    await page.click('#expiryModeChips [data-exp="si"]');
+    check(await page.locator('#productLot').isVisible() && await page.locator('#productExpiry').isVisible(), '26) con "Sí" y existencia inicial pide lote y caducidad');
+    await page.click('#productForm button.green');
+    await page.waitForTimeout(400);
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Paracetamol 750'))), '26) sin lote ni caducidad no se da de alta');
+    await page.fill('#productLot', 's/l');
+    await page.fill('#productExpiry', '2030-05-31');
+    await page.click('#productForm button.green');
+    await page.waitForFunction(() => state.products.some((p) => p.name === 'Paracetamol 750'), null, { timeout: 5000 }).catch(() => {});
+    const np26 = await page.evaluate(() => { const p = state.products.find((x) => x.name === 'Paracetamol 750'); return p && { sku: p.sku, stock: p.stock, mode: p.expiryMode, ing: p.ingredient, lots: lotsOf(p.sku).map((l) => [l.lot, l.expiry, l.qty]) }; });
+    check(np26 && np26.stock === 5 && np26.mode === 'si' && np26.ing === 'Paracetamol' && JSON.stringify(np26.lots) === JSON.stringify([['S/L', '2030-05-31', 5]]), '26) el alta guarda la existencia (5) en el lote S/L con su caducidad, el ingrediente y "lleva caducidad"', JSON.stringify(np26));
+    // buscar información (Google con nombre e ingrediente)
+    await page.evaluate((sku) => editProduct(sku), np26.sku);
+    await page.click('#productInfoBtn');
+    const url26 = await page.evaluate(() => window.__opened || '');
+    check(url26.startsWith('https://www.google.com/search?q=') && /Paracetamol%20750/.test(url26) && /medicamento/.test(url26), '26) "Buscar información" abre Google con el nombre y el ingrediente', url26);
+    await page.evaluate(() => closeProductForm());
+    // búsqueda por ingrediente y equivalentes
+    await page.evaluate(() => show('pos'));
+    await page.fill('#saleSearchInput', 'PARACETAMOL');
+    await page.dispatchEvent('#saleSearchInput', 'input');
+    await page.waitForTimeout(200);
+    check((await page.locator('#saleSearchResults [data-add="EQ-0001"]').count()) === 1 && (await page.locator('#saleSearchResults [data-add="EQ-0002"]').count()) === 1 && (await page.locator('#saleSearchResults [data-add="EQ-0003"]').count()) === 0, '26) Venta: buscar el ingrediente encuentra sus productos');
+    await page.fill('#saleSearchInput', '');
+    await page.dispatchEvent('#saleSearchInput', 'input');
+    await page.evaluate(() => addSkuToCart('EQ-0002'));
+    await page.waitForTimeout(200);
+    const eq26 = await page.locator('#equivBox').innerText().catch(() => '');
+    check(await page.locator('#equivBox').isVisible() && /Paracetamol 750/.test(eq26) && !/Tempra/.test(eq26) && /no significa misma dosis/.test(eq26), '26) Equivalentes: muestra solo los que tienen existencia, con la nota de dosis', eq26.replace(/\s+/g, ' '));
+    await page.evaluate(() => addSkuToCart('EQ-0001'));
+    await page.waitForSelector('#noStockDialog[open]', { timeout: 4000 });
+    check(/Paracetamol genérico/.test(await page.locator('#noStockEquiv').innerText()) && await page.locator('#noStockAsk').isVisible(), '26) "Sin existencia" ofrece los equivalentes con existencia y pregunta "¿lleva caducidad?"');
+    await page.click('[data-ns-exp="si"]');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForTimeout(400);
+    check((await stock('EQ-0001')) === 0 && await page.locator('#noStockDialog[open]').count() === 1, '26) "Sin existencia" con "Sí" no registra la entrada sin lote ni caducidad');
+    await page.fill('#noStockLot', 'T1');
+    await page.fill('#noStockExpiry', '2030-01-31');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForTimeout(800);
+    check((await stock('EQ-0001')) === 1 && (await call('__test_get_product', { sku: 'EQ-0001' })).expiryMode === 'si', '26) con lote y caducidad entra exacto (0 → 1) y queda "lleva caducidad"');
+    if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn');
+    // "No lleva": entra sin lote y ya no vuelve a preguntar
+    await page.evaluate(() => { show('movements'); setMoveType('entrada_compra'); selectMoveProduct('EQ-0003'); });
+    await page.fill('#moveQty', '4');
+    await page.click('[data-move-exp="no"]');
+    check(await page.locator('#moveLot').isHidden(), '26) con "No lleva" no se piden lote ni caducidad');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(700);
+    check((await stock('EQ-0003')) === 6 && (await call('__test_get_product', { sku: 'EQ-0003' })).expiryMode === 'no', '26) entra exacto (2 → 6) y queda "no lleva caducidad"');
+    await page.evaluate(async () => { await loadData(); selectMoveProduct('EQ-0003'); });
+    check(await page.locator('#moveExpiryAsk').isHidden(), '26) la pregunta sale una sola vez');
+    const after26b = await snap26();
+    check(JSON.stringify(after26b) === JSON.stringify(before26b), '26) nombres, códigos y existencias de lo que ya había quedan intactos', JSON.stringify([before26b, after26b]));
+    check(JSON.stringify(before26) === JSON.stringify(before26b), '26) la semilla es la misma en las dos partes');
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
   } finally {
