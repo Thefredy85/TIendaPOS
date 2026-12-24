@@ -1480,8 +1480,14 @@ async function main() {
     await page.fill('#authCode', '1234');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
-    // Inicio
-    check(await page.evaluate(() => state.view === 'home'), '24) al entrar se ve Inicio');
+    // v0.2.28: al entrar se ve Venta; Venta va primero en el menú y el ticket queda a la izquierda
+    check(await page.evaluate(() => state.view === 'pos'), '24) v0.2.28 al entrar se ve Venta');
+    {
+      const lay = await page.evaluate(() => ({ nav: [...document.querySelectorAll('#nav button')].map((b) => b.dataset.view), cart: document.querySelector('#view-pos .cart').getBoundingClientRect().left, prod: document.querySelector('#view-pos .sale-panel').getBoundingClientRect().left, scan: document.activeElement && document.activeElement.id }));
+      check(lay.nav[0] === 'pos' && lay.nav[1] === 'home', '24) v0.2.28 en el menú lateral va primero Venta y luego Inicio', JSON.stringify(lay.nav));
+      check(lay.cart < lay.prod, '24) v0.2.28 en la PC el ticket queda a la izquierda y los productos a la derecha', JSON.stringify(lay));
+    }
+    await page.evaluate(() => navTo('home'));
     {
       // v0.2.25: en la PC nada cambia: menú lateral, licencia en la esquina y el total dentro del ticket
       const pc = await page.evaluate(() => { window.placeLicenseBadge && placeLicenseBadge(); const b = document.getElementById('licenseBadge'); return { w: document.querySelector('header').getBoundingClientRect().width, body: !b || b.parentNode === document.body, foot: getComputedStyle(document.querySelector('#view-pos .cart-foot')).position }; });
@@ -1578,6 +1584,8 @@ async function main() {
     await page.fill('#authCode', '2001');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    check(await page.evaluate(() => state.view === 'pos'), '24) v0.2.28 el cajero también entra directo a Venta');
+    await page.evaluate(() => navTo('home'));
     await page.waitForSelector('#homeSoldToday', { timeout: 4000 });
     check(!/Utilidad/.test(await page.locator('#homeBox').innerText()), '24) Inicio: el cajero NO ve la utilidad');
     await page.evaluate(() => show('cashcut'));
