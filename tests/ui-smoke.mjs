@@ -93,6 +93,8 @@ async function login(page) {
   await page.fill('#authCode', '1234');
   await page.press('#authCode', 'Enter');
   await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+  // v0.2.24: al entrar se ve Inicio; los casos de venta siguen en la pantalla de Venta (como F1)
+  await page.evaluate(() => { if (state.view === 'home') show('pos'); });
 }
 
 async function openCash(page) {
@@ -103,10 +105,9 @@ async function openCash(page) {
 }
 
 async function tapProduct(page, sku) {
+  // v0.2.23: los productos se ven en la misma pantalla de venta (ya no hay ventana aparte)
   await page.click('[data-cat="Bebidas"]');
-  await page.waitForSelector('#productDialog[open]');
   await page.click(`#productGrid [data-add="${sku}"]`);
-  await page.waitForFunction(() => !document.getElementById('productDialog').open, null, { timeout: 4000 }).catch(() => {});
 }
 
 const cartRows = (page) => page.locator('#cartList .cart-row').count();
@@ -114,9 +115,8 @@ const stock = async (sku) => (await call('__test_get_product', { sku })).stock;
 
 async function pay(page) {
   await page.click('#checkoutBtn');
-  await page.waitForSelector('#autoFillPaymentBtn', { state: 'visible' });
-  await page.click('#autoFillPaymentBtn');
-  await page.click('#addPaymentBtn');
+  // v0.2.24: cobro en un paso; Cobrar con "Recibido" vacío = efectivo exacto
+  await page.waitForSelector('#confirmPayBtn', { state: 'visible' });
   await page.click('#confirmPayBtn');
 }
 
@@ -155,7 +155,7 @@ async function main() {
     check(/2/.test(qtyText), 'el boton + del ticket suma una pieza');
     await pay(page);
     try {
-      await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 });
+      await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 });
       ok('el cobro se completa y sale el ticket');
     } catch { bad('el cobro se completa y sale el ticket'); }
     check((await stock('BEB-0001')) === 8, 'inventario: Agua 10 -> 8', `(quedo ${await stock('BEB-0001')})`);
@@ -177,7 +177,7 @@ async function main() {
     const total = await page.locator('#cartList').innerText();
     check(total.includes('13.50'), 'el ticket ya muestra el precio nuevo', total.replace(/\s+/g, ' '));
     await pay(page);
-    try { await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }); ok('el cobro con el precio nuevo funciona'); } catch { bad('el cobro con el precio nuevo funciona'); }
+    try { await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }); ok('el cobro con el precio nuevo funciona'); } catch { bad('el cobro con el precio nuevo funciona'); }
     check((await stock('BEB-0001')) === 9, 'inventario: Agua 10 -> 9');
     await context.close();
 
@@ -194,10 +194,8 @@ async function main() {
     await pay(page);
     try { await toastHas(page, 'El total cambió'); ok('se recupera y avisa en lugar de dejar la caja trabada'); } catch { bad('se recupera y avisa en lugar de dejar la caja trabada'); }
     check((await stock('BEB-0001')) === 10, 'no se descuento inventario en el intento fallido');
-    await page.click('#autoFillPaymentBtn');
-    await page.click('#addPaymentBtn');
     await page.click('#confirmPayBtn');
-    try { await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }); ok('despues de recuperarse se puede cobrar'); } catch { bad('despues de recuperarse se puede cobrar'); }
+    try { await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }); ok('despues de recuperarse se puede cobrar'); } catch { bad('despues de recuperarse se puede cobrar'); }
     check((await stock('BEB-0001')) === 9, 'inventario: Agua 10 -> 9');
     await context.close();
 
@@ -234,6 +232,8 @@ async function main() {
     await login(page);
     if (await page.locator('#duplicateCodesDialog[open]').count()) await page.click('#closeDuplicateCodesBtn').catch(() => {});
     const fillProduct = async ({ barcode, name, category, price, cost, stock: qty }) => {
+      // v0.2.24: el formulario solo aparece al pulsar "Nuevo producto" o "Editar"
+      if (!(await page.locator('#productForm').isVisible())) await page.click('#productNewBtn');
       await page.fill('#barcodeInput', barcode);
       await page.fill('#nameInput', name);
       await page.selectOption('#categoryInput', category);
@@ -241,9 +241,15 @@ async function main() {
       await page.fill('#priceInput', String(price));
       if (qty !== undefined && !(await page.locator('#stockInput').isDisabled())) await page.fill('#stockInput', String(qty));
       await page.evaluate(() => document.getElementById('productForm').requestSubmit());
-      await page.waitForTimeout(1200);
+      // espera a que termine el guardado (el formulario se limpia) o a que pida confirmar
+      await page.waitForFunction(() => document.getElementById('barcodeInput').value === '' || document.getElementById('confirmDialog').open, null, { timeout: 6000 }).catch(() => {});
+      await page.waitForTimeout(400);
     };
-    const findByBarcode = async (bc) => (await snapshot()).products.find((p) => p.barcode === bc);
+    const findByBarcode = async (bc) => {
+      // espera hasta 4 s a que el alta llegue a la base (la pantalla guarda de forma asíncrona)
+      for (let i = 0; i < 20; i++) { const p = (await snapshot()).products.find((x) => x.barcode === bc); if (p) return p; await page.waitForTimeout(200); }
+      return undefined;
+    };
     const inProductsTable = (name) => page.locator('#productsTable', { hasText: name }).count();
     const inSaleGrid = async (p) => {
       await page.evaluate(() => show('pos'));
@@ -252,17 +258,37 @@ async function main() {
       await page.click(`[data-cat="${p.category}"]`);
       await page.waitForTimeout(300);
       const n = await page.locator(`#productGrid [data-add="${p.sku}"]`).count();
-      await page.keyboard.press('Escape');
       return n > 0;
     };
 
     // a) alta normal
     await page.evaluate(() => show('products'));
+    // v0.2.24: tabla a todo el ancho; el formulario aparece solo con Nuevo o Editar y dice cuál es
+    check(!(await page.locator('#productForm').isVisible()), 'v0.2.24) al entrar a Productos el formulario está oculto');
+    await page.click('#productNewBtn');
+    check((await page.locator('#productFormTitle').innerText()) === 'Nuevo producto' && !(await page.locator('#stockInput').isDisabled()), 'v0.2.24) "Nuevo producto" abre el formulario de alta con existencia inicial');
+    await page.click('#closeProductFormBtn');
+    check(!(await page.locator('#productForm').isVisible()), 'v0.2.24) la ✕ cierra el formulario');
     await fillProduct({ barcode: '7501000000017', name: 'Galletas Nuevas', category: 'Botanas', price: 20, cost: 12, stock: 6 });
     let created = await findByBarcode('7501000000017');
     check(!!created && created.stock === 6, 'a) un alta normal se guarda con su existencia');
     check((await inProductsTable('Galletas Nuevas')) > 0, 'a) aparece en la tabla de Productos');
     check(created && (await inSaleGrid(created)), 'a) aparece en Venta dentro de su categoria');
+    // v0.2.24: al guardar, el cursor ya no brinca al código si se está escribiendo en otro campo
+    // (antes el texto del nombre podía caer en el código de barras y el alta no se guardaba)
+    await page.evaluate(() => show('products'));
+    if (!(await page.locator('#productForm').isVisible())) await page.click('#productNewBtn');
+    await page.fill('#barcodeInput', '7501000000079');
+    await page.fill('#nameInput', 'Prueba Cursor');
+    await page.selectOption('#categoryInput', 'Botanas');
+    await page.fill('#priceInput', '9');
+    await page.fill('#stockInput', '1');
+    await page.evaluate(() => document.getElementById('productForm').requestSubmit());
+    await page.waitForFunction(() => document.getElementById('barcodeInput').value === '', null, { timeout: 6000 }).catch(() => {});
+    await page.focus('#nameInput');
+    await page.waitForTimeout(600);
+    check(await page.evaluate(() => document.activeElement?.id === 'nameInput'), 'v0.2.24) después de guardar, el cursor se queda donde se está escribiendo');
+    await page.evaluate(() => { $('productForm').reset(); });
 
     // b) categoria que aun no tenia productos
     await page.evaluate(() => show('products'));
@@ -282,6 +308,7 @@ async function main() {
     // d) LA FALLA: Editar desde la alerta de duplicados, salir sin guardar y dar de alta otro
     await page.evaluate(() => editProduct('DUP-0002'));
     check(await page.locator('#editingBanner:not(.hide)').count() > 0, 'd) al editar se ve el aviso "Editando"');
+    check((await page.locator('#productFormTitle').innerText()) === 'Editar producto' && (await page.locator('#stockInput').isDisabled()), 'v0.2.24) Editar dice "Editar producto" y no deja cambiar la existencia');
     await page.evaluate(() => show('pos'));
     await page.waitForTimeout(300);
     await page.evaluate(() => show('products'));
@@ -312,7 +339,7 @@ async function main() {
     check(after.sales === before.sales, 'g) las ventas quedan intactas');
     check(before.products.every((b) => after.products.some((a) => a.sku === b.sku && a.stock === b.stock && a.name === b.name && a.barcode === b.barcode)),
       'g) los productos que ya existian (nombre, codigo y existencia) quedan intactos');
-    check(after.products.length === before.products.length + 5, 'g) se crearon exactamente 5 productos nuevos', `${before.products.length} -> ${after.products.length}`);
+    check(after.products.length === before.products.length + 6, 'g) se crearon exactamente 6 productos nuevos', `${before.products.length} -> ${after.products.length}`);
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
 
@@ -327,8 +354,7 @@ async function main() {
       await page.press('#scanInput', 'Enter');
       await page.waitForTimeout(300);
       await pay(page);
-      await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-      await page.click('#closeReceiptBtn').catch(() => {});
+      await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
       await page.waitForTimeout(300);
     };
 
@@ -393,6 +419,7 @@ async function main() {
     await page.fill('#authCode', '2001');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    await page.evaluate(() => { if (state.view === 'home') show('pos'); }); // v0.2.24: al entrar se ve Inicio
     check(await page.evaluate(() => state.user && state.user.role === 'cajero'), '7) el cajero entra con su clave');
     await openCash(page);
     await sellByScan('111');
@@ -434,8 +461,7 @@ async function main() {
     check(await page.evaluate(() => !state.cart.some((l) => l.sku === 'NEG-001')), '8) un producto en negativo tampoco se vende');
     await page.click('#cancelNoStockBtn').catch(() => {});
     await pay(page);
-    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
     await page.waitForTimeout(800);
     const s8 = [await stock('BEB-0001'), await stock('DUP-0002'), await stock('CERO-001')];
     check(JSON.stringify(s8) === JSON.stringify([9, 3, 0]), '8) cada producto se descuenta exacto en la base (Agua 9, Galleta B 3, Chicle sigue en 0)', JSON.stringify(s8));
@@ -582,6 +608,7 @@ async function main() {
     await page.fill('#authCode', '2001');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    await page.evaluate(() => { if (state.view === 'home') show('pos'); }); // v0.2.24: al entrar se ve Inicio
     await page.evaluate(() => refreshLicense());
     await page.waitForTimeout(400);
     const bannerC = await page.locator('#licenseBanner').innerText().catch(() => '');
@@ -610,6 +637,7 @@ async function main() {
     await page.fill('#authCode', '2468');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    await page.evaluate(() => { if (state.view === 'home') show('pos'); }); // v0.2.24: al entrar se ve Inicio
     check(await page.evaluate(() => state.user && state.user.role === 'encargado' && state.user.displayName === 'Ana López'), '13) entra con el PIN nuevo, con su nombre y rol nuevos');
     await openCash(page);
     await sellByScan('111');
@@ -643,6 +671,7 @@ async function main() {
     const in10 = await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 30000 }).then(() => true).catch(() => false);
     check(in10, `10) la app abre con 7,000 ventas acumuladas (${Math.round((Date.now() - t10) / 100) / 10} s)`);
     if (in10) {
+      await page.evaluate(() => { if (state.view === 'home') show('pos'); }); // v0.2.24: al entrar se ve Inicio
       await openCash(page);
       await sellByScan('111');
       check((await stock('BEB-0001')) === 9, '10) la base descuenta');
@@ -749,7 +778,7 @@ async function main() {
       await page.evaluate(() => show('kardex'));
       await page.waitForSelector('#view-kardex:not(.hide)', { timeout: 4000 });
       await page.fill('#kardexSearch', '0111');
-      await page.click('#kardexRunBtn');
+      await page.press('#kardexSearch', 'Enter'); // v0.2.24: un solo campo; Enter consulta (30 días por defecto)
       await page.waitForFunction(() => document.querySelectorAll('#kardexTable tbody tr').length > 0, null, { timeout: 6000 });
       const kTxt = await page.locator('#kardexTable').innerText();
       check(['Venta', 'Entrada', 'Merma'].every((t) => kTxt.includes(t)), '11f) el kardex muestra ventas, entradas y mermas del producto');
@@ -770,14 +799,11 @@ async function main() {
       const sales11g = await page.evaluate(() => state.sales.length);
       await page.keyboard.press('F9');
       check(await page.evaluate(() => state.view === 'checkout'), '11g) F9 abre el cobro');
-      await page.click('#autoFillPaymentBtn');
-      await page.click('#addPaymentBtn');
       await page.keyboard.press('F9');
       await page.waitForFunction(() => state.cart.length === 0, null, { timeout: 6000 }).catch(() => {});
       check((await stock('BEB-0001')) === s11g - 1, '11g) F9 otra vez cobra y descuenta una sola vez', `${s11g} -> ${await stock('BEB-0001')}`);
       check(await page.evaluate((n) => state.sales.length === n + 1, sales11g), '11g) queda una venta');
-      await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-      await page.click('#closeReceiptBtn').catch(() => {});
+      await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
       await page.evaluate(() => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); show('pos'); });
       await page.keyboard.press('F9');
       check(await page.evaluate(() => state.view === 'pos'), '11g) F9 con el ticket vacío no abre el cobro');
@@ -797,6 +823,7 @@ async function main() {
     await page.fill('#authCode', '2001');
     await page.press('#authCode', 'Enter');
     await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    await page.evaluate(() => { if (state.view === 'home') show('pos'); }); // v0.2.24: al entrar se ve Inicio
     await openCash(page);
     await page.fill('#scanInput', '557');
     await page.press('#scanInput', 'Enter');
@@ -818,8 +845,7 @@ async function main() {
     check(m14.length === 1 && m14[0].user === 'Ana' && m14[0].authorizedBy === 'Admin', '14) el movimiento dice quién la registró y quién autorizó', JSON.stringify(m14.map((m) => [m.user, m.authorizedBy])));
     if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn'); // queda 1: aviso de inventario bajo
     await pay(page);
-    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
     await page.waitForTimeout(600);
     check((await stock('CERO-002')) === 1, '14) se cobra y descuenta exacto (2 -> 1)');
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
@@ -879,13 +905,19 @@ async function main() {
     await page.waitForSelector('#view-movements:not(.hide)');
     const pick16 = async (sku, qty, type) => {
       await page.evaluate(([t]) => setMoveType(t), [type]);
-      await page.selectOption('#moveCategory', 'Bebidas');
-      await page.selectOption('#moveSku', sku);
+      // v0.2.24: el producto se escanea (las listas por categoría quedan plegadas como respaldo)
+      const code16 = await page.evaluate((k) => state.products.find((p) => p.sku === k)?.barcode || k, sku);
+      await page.fill('#moveScan', code16);
+      await page.press('#moveScan', 'Enter');
+      await page.waitForFunction((k) => document.getElementById('moveSku').value === k, sku, { timeout: 4000 });
       await page.fill('#moveQty', String(qty));
     };
     // v0.2.20: en Entrada/Salida/Merma el producto se ve con su código antes del nombre
     await pick16('FLA-0001', 9, 'merma');
-    const opt16 = await page.locator('#moveSku option:checked').innerText();
+    const opt16 = await page.evaluate(() => document.querySelector('#moveSku option:checked')?.textContent || '');
+    const card16 = await page.locator('#moveProductCard').innerText();
+    check(/Flan lala/.test(card16) && /7501020510041/.test(card16) && /Existencia actual: 9/.test(card16), 'v0.2.24) al escanear sale la tarjeta con nombre, código y existencia actual', card16);
+    check(/de 9 a 0/.test(await page.locator('#movePreview').innerText()), 'v0.2.24) antes de guardar dice "La existencia pasa de 9 a 0"');
     check(/^7501020510041 · Flan lala · .* · existencia 9$/.test(opt16), '16) el producto se elige con su código antes del nombre', opt16);
     // merma sin motivo: no se registra
     await page.evaluate(() => document.getElementById('movementForm').requestSubmit());
@@ -1011,7 +1043,7 @@ async function main() {
     const calls = await page.evaluate(() => (window.__pre || []).map((t) => JSON.stringify(t)));
     check(calls.every((c, i) => i === 0 || c !== calls[i - 1]), '19) solo manda cuando el ticket cambia', String(calls.length));
     await pay(page);
-    try { await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }); ok('19) el cobro se completa'); } catch { bad('19) el cobro se completa'); }
+    try { await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }); ok('19) el cobro se completa'); } catch { bad('19) el cobro se completa'); }
     const emptied = await page.waitForFunction(() => {
       const t = (window.__pre || []).slice(-1)[0];
       return !!t && t.items.length === 0;
@@ -1057,8 +1089,37 @@ async function main() {
       await p.keyboard.press('Enter');
       await p.waitForTimeout(500);
       check((await p.locator('#cartList .cart-row').count()) === 1, '18) escanear el código agrega el producto en el celular');
-      await pay(p);
+      // v0.2.25: en el celular el encabezado es una fila delgada, la licencia es un punto y la barra de cobro queda fija abajo
+      await p.evaluate(() => window.placeLicenseBadge && placeLicenseBadge());
+      const mob = await p.evaluate(() => {
+        const h = document.querySelector('header').getBoundingClientRect();
+        const b = document.getElementById('licenseBadge');
+        const foot = document.querySelector('#view-pos .cart-foot');
+        const cb = document.getElementById('checkoutBtn').getBoundingClientRect();
+        return { h: h.height, inHead: !!(b && b.closest('header') && b.classList.contains('lic-dot')), bw: b ? b.getBoundingClientRect().width : 0,
+          fixed: getComputedStyle(foot).position === 'fixed', cbIn: cb.top >= 0 && cb.bottom <= innerHeight + 1, vh: innerHeight };
+      });
+      check(mob.h <= 80, '18) v0.2.25 el encabezado del celular es una sola fila delgada', String(mob.h));
+      check(mob.inHead && mob.bw <= 20, '18) v0.2.25 la licencia es un punto dentro del encabezado (no tapa el contenido)', JSON.stringify(mob));
+      check(mob.fixed && mob.cbIn, '18) v0.2.25 el total y "Cobrar" quedan fijos abajo, siempre a la vista', JSON.stringify(mob));
+      await p.click('#checkoutBtn');
+      await p.waitForSelector('#confirmPayBtn', { state: 'visible' });
+      const co = await p.evaluate(() => {
+        const t = document.getElementById('checkoutBigTotal').getBoundingClientRect();
+        const r = document.getElementById('paymentAmountInput').getBoundingClientRect();
+        const hb = document.querySelector('header').getBoundingClientRect().bottom;
+        return { ok: t.top >= hb - 1 && r.bottom <= innerHeight + 1, t: t.top, r: r.bottom, hb };
+      });
+      check(co.ok, '18) v0.2.25 al abrir el cobro se ven "Total a pagar" y "Recibido" sin desplazarse', JSON.stringify(co));
+      await p.click('#confirmPayBtn');
       await p.waitForFunction(() => !state.cart.length, null, { timeout: 8000 }).catch(() => {});
+      await p.waitForTimeout(300);
+      const ls = await p.evaluate(() => {
+        const b = document.getElementById('lastSaleBox').getBoundingClientRect();
+        const hb = document.querySelector('header').getBoundingClientRect().bottom;
+        return { ok: !document.getElementById('lastSaleBox').classList.contains('hide') && b.top >= hb - 2 && b.top < innerHeight / 2, top: b.top, hb };
+      });
+      check(ls.ok, '18) v0.2.25 al cobrar se ve el recuadro verde con el cambio', JSON.stringify(ls));
       const sales = await lanGet('/__test/sales');
       check(sales.length === 1 && sales[0].terminal === 'Celular' && sales[0].notes === 'Venta desde celular', '18) la venta queda en la base de la PC marcada "Celular"', JSON.stringify(sales.map((s) => [s.terminal, s.notes])));
       const agua = await lanGet('/__test/item', { store: 'products', id: 'BEB-0001' });
@@ -1090,8 +1151,7 @@ async function main() {
     await scan('7501000000181');
     if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn'); // queda 1: aviso de inventario bajo
     await pay(page);
-    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
     await page.waitForTimeout(600);
     check((await stock('BID-0181')) === 1, '20) la venta descuenta exacto (3 -> 1)', String(await stock('BID-0181')));
     // b) una entrada equivocada de 5 en Movimientos
@@ -1134,10 +1194,647 @@ async function main() {
     await page.waitForFunction(() => state.cart.some((l) => l.sku === 'PAL-0001'), null, { timeout: 6000 }).catch(() => {});
     check((await page.locator('#confirmDialog[open]').count()) === 0 && (await stock('PAL-0001')) === 3, '20) una entrada normal (3) no pide confirmar y suma exacto', String(await stock('PAL-0001')));
     await pay(page);
-    await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).catch(() => {});
-    await page.click('#closeReceiptBtn').catch(() => {});
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
     await page.waitForTimeout(600);
     check((await stock('PAL-0001')) === 2 && (await stock('BID-0181')) === 1, '20) se cobra y descuenta exacto (Paleta 3 -> 2, Bida intacta en 1)', JSON.stringify([await stock('PAL-0001'), await stock('BID-0181')]));
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+    // v0.2.23: modo farmacia. Entrada con lote y caducidad desde la pantalla, venta que saca
+    // primero lo que no tiene lote y luego el lote que caduca antes, sin vender lo caducado.
+    console.log('\n21) Farmacia: lote y caducidad en la entrada, venta por caducidad y pantalla de Caducidades');
+    await seed([product('MED-0001', '7501000000500', 'Amoxicilina 500', 80, 2)]);
+    const token21 = (await call('login', { code: '1234' })).sessionToken;
+    await call('pharmacy_set', { enabled: true }, token21);
+    await call('save_catalog', { kind: 'category', name: 'Bebidas' }, token21);
+    const lots21 = async () => ((await call('data', {}, token21)).lots || []).filter((l) => l.sku === 'MED-0001');
+    const lotQty21 = async (code) => (await lots21()).filter((l) => l.lot === code).reduce((a, l) => a + l.qty, 0);
+    const dayOff = (n) => { const d = new Date(); d.setDate(d.getDate() + n); const p = (x) => String(x).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(async () => { await loadData(); show('movements'); setMoveType('entrada_compra'); });
+    await page.waitForSelector('#view-movements:not(.hide)');
+    check(await page.locator('#moveLot').isVisible() && await page.locator('#moveExpiry').isVisible(), '21) con modo farmacia, la entrada pide lote y caducidad');
+    await page.fill('#moveScan', await page.evaluate(() => state.products.find((p) => p.sku === 'MED-0001')?.barcode || 'MED-0001'));
+    await page.press('#moveScan', 'Enter');
+    await page.waitForFunction(() => document.getElementById('moveSku').value === 'MED-0001', null, { timeout: 4000 });
+    // v0.2.27: un producto que aún no dice si lleva caducidad pregunta primero (una sola vez)
+    check(await page.locator('#moveExpiryAsk').isVisible(), '21) v0.2.27 la primera entrada pregunta "¿lleva caducidad?"');
+    await page.fill('#moveQty', '3');
+    await page.click('[data-move-exp="si"]');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(400);
+    check((await stock('MED-0001')) === 2, '21) v0.2.27 con "Sí" y sin lote ni caducidad no se guarda la entrada');
+    await page.fill('#moveLot', 'a1');
+    await page.fill('#moveExpiry', dayOff(120));
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(900);
+    check((await stock('MED-0001')) === 5 && (await lotQty21('A1')) === 3, '21) la entrada suma a la existencia (2 -> 5) y crea el lote A1 con 3', JSON.stringify([await stock('MED-0001'), await lots21()]));
+    // un lote que ya caducó (llegó así o se quedó en el anaquel)
+    await call('movement', { sku: 'MED-0001', type: 'entrada_compra', quantity: 1, lot: 'VIEJO', expiry: dayOff(-2), reason: 'Compra' }, token21);
+    await page.evaluate(async () => { await loadData(); show('pos'); });
+    // se venden 3: salen las 2 sin lote y 1 del lote A1; el caducado no se toca
+    for (let i = 0; i < 3; i++) {
+      await scan('7501000000500');
+      if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn');
+    }
+    await pay(page);
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(700);
+    check((await stock('MED-0001')) === 3, '21) la venta descuenta exacto (6 -> 3)', String(await stock('MED-0001')));
+    check((await lotQty21('A1')) === 2 && (await lotQty21('VIEJO')) === 1, '21) salió primero lo sin lote, luego A1; el lote caducado no se vendió', JSON.stringify(await lots21()));
+    await page.evaluate(async () => { await loadData(); show('expiry'); });
+    await page.waitForSelector('#view-expiry:not(.hide)');
+    const t21 = await page.locator('#expiryTable').innerText().catch(() => '');
+    check(/VIEJO/.test(t21) && /Caduc/.test(t21), '21) Caducidades muestra el lote caducado', t21.slice(0, 200));
+    check(errors.length === 0, '21) sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    console.log('\n22) Diseño C: productos a la vista en la venta, sin ventana aparte');
+    {
+      const many = [];
+      for (let i = 1; i <= 130; i++) many.push({ ...product(`MAS-${String(i).padStart(3, '0')}`, `75099${String(i).padStart(8, '0')}`, `Producto ${String(i).padStart(3, '0')}`, 10, 5), category: 'Abarrotes' });
+      await seed(many);
+      const t22 = (await call('login', { code: '1234' })).sessionToken;
+      // una caja que guardó los colores de antes tal cual: se ve el diseño nuevo; uno personalizado se respeta
+      await call('save_settings', { accent: '#125f56', accent2: '#cf7f2a', danger: '#aa0000' }, t22);
+      const before22 = await call('data', {}, t22);
+      ({ page, errors, context } = await newPage(browser));
+      await login(page);
+      await openCash(page).catch(() => {});
+      await page.waitForTimeout(400);
+      const css22 = await page.evaluate(() => ['--accent', '--danger'].map((v) => document.documentElement.style.getPropertyValue(v).trim().toLowerCase()));
+      check(css22[0] === '#2563eb', '22) el color de antes guardado tal cual se muestra con el azul nuevo', css22[0]);
+      check(css22[1] === '#aa0000', '22) un color personalizado se respeta', css22[1]);
+      check((await page.locator('#productDialog').count()) === 0, '22) ya no existe la ventana de productos');
+      check((await page.locator('#categoryGrid [data-cat=""]').count()) === 1, '22) hay pestaña "Todos"');
+      const visible22 = await page.locator('#productGrid [data-add]').count();
+      check(visible22 === 120 && (await page.locator('#productGrid [data-grid-more]').count()) === 1, '22) "Todos" muestra 120 productos y el botón "Mostrar más"', String(visible22));
+      await page.click('#productGrid [data-grid-more]');
+      check((await page.locator('#productGrid [data-add]').count()) === 133, '22) "Mostrar más" enseña el resto (133)');
+      await page.click('[data-cat="Bebidas"]');
+      check((await page.locator('#productGrid [data-add]').count()) === 3, '22) la pestaña Bebidas filtra (Agua, Refresco y Granel)');
+      await page.click('#productGrid [data-add="BEB-0001"]');
+      await page.click('#productGrid [data-add="BEB-0001"]');
+      check((await cartRows(page)) === 1 && /2/.test(await page.locator('#cartList .cart-row').first().innerText()), '22) tocar dos veces la tarjeta suma 2 piezas al ticket');
+      check(/8 pz/.test(await page.locator('#productGrid [data-add="BEB-0001"]').innerText()), '22) la tarjeta muestra la existencia que queda (10 - 2 = 8)');
+      check(/2 artículos/.test(await page.locator('#cartCount').innerText()), '22) el ticket dice cuántos artículos lleva');
+      await page.fill('#saleSearchInput', 'refresco');
+      await page.dispatchEvent('#saleSearchInput', 'input');
+      await page.waitForTimeout(300);
+      check(await page.locator('#saleSearchResults [data-add="P1759000000000ABC"]').isVisible() && !(await page.locator('#productGrid').isVisible()), '22) al buscar se ven los resultados en lugar de la cuadrícula');
+      await page.fill('#saleSearchInput', '');
+      await page.dispatchEvent('#saleSearchInput', 'input');
+      await pay(page);
+      await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      check((await stock('BEB-0001')) === 8 && (await stock('P1759000000000ABC')) === 5 && (await stock('MAS-001')) === 5, '22) el cobro descuenta exacto (Agua 10 -> 8) y lo demás queda igual');
+      const after22 = await call('data', {}, t22);
+      const same22 = before22.products.every((p) => { const q = after22.products.find((x) => x.sku === p.sku); return q && q.name === p.name && q.barcode === p.barcode && (p.sku === 'BEB-0001' || q.stock === p.stock); });
+      check(same22 && after22.products.length === before22.products.length, '22) nombres, códigos y existencias de lo que ya había quedan intactos');
+      check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+      await context.close();
+    }
+
+    // v0.2.24 (fase 1 del cobro): un solo paso, billetes, cambio a la vista, sin ventana "Venta cerrada"
+    // y sin recargar todo después de cobrar. El descuento del inventario no cambia.
+    console.log('\n23) Cobro en un paso: Enter cobra, billetes, cambio a la vista y sin recargar');
+    await seed();
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page);
+    const t23 = (await call('login', { code: '1234' })).sessionToken;
+    const before23 = await call('data', {}, t23);
+    await page.evaluate(() => {
+      window.__ops = []; window.__opens = 0;
+      const br = window.__bridge;
+      window.__bridge = (op, payload, token) => { window.__ops.push(op); return br(op, payload, token); };
+      const o = window.open; window.open = (...a) => { window.__opens++; return o(...a); };
+      // una caja que guardó "mostrar el ticket en pantalla" (lo de antes) ya no ve la ventana
+      state.settings.ticketShowReceiptDialog = true; state.settings.closedSaleDialog = false; state.settings.ticketAutoPrint = false;
+    });
+    const screenMatchesDb = async (skus) => {
+      const d = await call('data', {}, t23);
+      return page.evaluate(([db, ks]) => ks.every((k) => { const a = state.products.find((p) => p.sku === k), b = db.find((p) => p.sku === k); return a && b && Number(a.stock) === Number(b.stock); }), [d.products, skus]);
+    };
+    // a) efectivo: escribir lo recibido y Enter
+    await tapProduct(page, 'BEB-0001');
+    await tapProduct(page, 'P1759000000000ABC'); // 12.50 + 18 = 30.50
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.waitForTimeout(150);
+    check(await page.evaluate(() => document.activeElement?.id === 'paymentAmountInput'), '23) F9 abre el cobro con el cursor en "Recibido"');
+    const bills = await page.locator('#quickBills [data-bill]').allInnerTexts();
+    check(JSON.stringify(bills) === JSON.stringify(['Exacto', '$50', '$100', '$200', '$500']), '23) billetes: Exacto y solo los que alcanzan ($20 no sale con $30.50)', JSON.stringify(bills));
+    check(await page.locator('#autoFillPaymentBtn').isHidden() && await page.locator('#addPaymentBtn').isHidden(), '23) "Auto" y "Agregar pago" ya no están en el camino normal');
+    await page.keyboard.type('50');
+    check(/Cambio/.test(await page.locator('#checkoutChangeBox').innerText()) && /19\.50/.test(await page.locator('#checkoutChangeText').innerText()), '23) el cambio se ve mientras se escribe ($19.50)');
+    await page.evaluate(() => { window.__ops = []; });
+    const t23a = Date.now();
+    await page.keyboard.press('Enter');
+    const done23a = await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).then(() => true).catch(() => false);
+    check(done23a, `23) Enter cobra y regresa a la venta (${Date.now() - t23a} ms)`);
+    check(await page.evaluate(() => !document.getElementById('receiptDialog').open && state.view === 'pos'), '23) no sale la ventana "Venta cerrada" (aunque la caja tuviera guardada la opción vieja)');
+    check(/19\.50/.test(await page.locator('#lastSaleChange').innerText()), '23) el cambio queda grande en el ticket ($19.50)');
+    check((await stock('BEB-0001')) === 9 && (await stock('P1759000000000ABC')) === 4, '23) la base descuenta exacto (Agua 10 -> 9, Refresco 5 -> 4)');
+    check(await screenMatchesDb(['BEB-0001', 'P1759000000000ABC', 'GRA-0001']), '23) la pantalla muestra la misma existencia que la base, sin recargar');
+    const ops23 = await page.evaluate(() => window.__ops.slice());
+    check(ops23.includes('checkout') && !ops23.includes('data'), '23) después de cobrar ya no se vuelve a cargar todo', JSON.stringify(ops23));
+    // b) lo recibido no alcanza: no cobra
+    await tapProduct(page, 'BEB-0001');
+    check(await page.locator('#lastSaleBox').isHidden(), '23) al agregar el siguiente producto se quita el recuadro de la venta anterior');
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.waitForTimeout(150);
+    await page.keyboard.type('10');
+    await page.keyboard.press('Enter');
+    try { await toastHas(page, 'Faltan'); ok('23) si lo recibido no alcanza avisa "Faltan" y no cobra'); } catch { bad('23) si lo recibido no alcanza avisa "Faltan" y no cobra'); }
+    check((await stock('BEB-0001')) === 9 && await page.evaluate(() => state.view === 'checkout' && state.cart.length === 1), '23) no se movió la existencia y el ticket sigue igual');
+    // c) vacío + Enter = exacto
+    await page.fill('#paymentAmountInput', '');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    check((await stock('BEB-0001')) === 8 && /\$0\.00/.test(await page.locator('#lastSaleChange').innerText()), '23) "Recibido" vacío + Enter cobra exacto (cambio $0.00)');
+    // d) un billete cobra de una vez
+    await tapProduct(page, 'GRA-0001'); // 9.00
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#quickBills [data-bill="20"]');
+    await page.click('#quickBills [data-bill="20"]');
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    check((await stock('GRA-0001')) === 6 && /11\.00/.test(await page.locator('#lastSaleChange').innerText()), '23) el botón $20 cobra de una vez (cambio $11.00)');
+    // e) tarjeta: Enter cobra el total
+    await tapProduct(page, 'P1759000000000ABC');
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.click('#paymentMethodPicker [data-method="Tarjeta"]');
+    check(await page.locator('#payAmountRow').isHidden() && /18\.00/.test(await page.locator('#nonCashNote').innerText()), '23) con tarjeta no se teclea monto: se cobra el total');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    const sales23 = (await call('data', {}, t23)).sales;
+    const card23 = sales23.find((x) => x.paymentMethod === 'Tarjeta');
+    check((await stock('P1759000000000ABC')) === 3 && !!card23 && Number((card23.paymentBreakdown || {}).Tarjeta) === 18, '23) tarjeta: venta con el total exacto y existencia 4 -> 3');
+    // f) dividir pago: tarjeta + efectivo con cambio
+    await tapProduct(page, 'BEB-0001');
+    await tapProduct(page, 'BEB-0001'); // 25.00
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.click('#splitPayBtn');
+    check(await page.locator('#splitSummary').isVisible() && await page.locator('#addPaymentBtn').isVisible(), '23) "Dividir pago" muestra el cobro con varias formas');
+    await page.click('#paymentMethodPicker [data-method="Tarjeta"]');
+    await page.fill('#paymentAmountInput', '10');
+    await page.click('#addPaymentBtn');
+    await page.click('#paymentMethodPicker [data-method="Efectivo"]');
+    await page.fill('#paymentAmountInput', '20');
+    await page.press('#paymentAmountInput', 'Enter');
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    const split23 = (await call('data', {}, t23)).sales.find((x) => x.paymentMethod === 'Mixto');
+    check((await stock('BEB-0001')) === 6 && !!split23 && Number(split23.paymentBreakdown.Tarjeta) === 10 && Number(split23.paymentBreakdown.Efectivo) === 15, '23) dividir pago: Tarjeta $10 + Efectivo $15, Agua 8 -> 6', JSON.stringify(split23 && split23.paymentBreakdown));
+    check(/5\.00/.test(await page.locator('#lastSaleChange').innerText()), '23) dividir pago: el cambio del efectivo ($5.00) queda a la vista');
+    // g) imprimir desde el recuadro
+    await page.click('#lastSalePrintBtn');
+    check(await page.evaluate(() => window.__opens >= 1), '23) "Imprimir ticket" imprime la venta recién cobrada');
+    // h) Esc regresa a la venta sin perder el ticket
+    await tapProduct(page, 'BEB-0001');
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.keyboard.press('Escape');
+    check(await page.evaluate(() => state.view === 'pos' && state.cart.length === 1), '23) Esc regresa a la venta con el ticket intacto');
+    // i) quien quiera la ventana "Venta cerrada" la puede prender (se guarda)
+    const saved23 = await call('save_settings', { ...before23.settings, closedSaleDialog: true }, t23);
+    check(saved23.settings && saved23.settings.closedSaleDialog === true, '23) la opción "Mostrar la ventana Venta cerrada" se guarda');
+    await page.evaluate(() => { state.settings.closedSaleDialog = true; });
+    await pay(page);
+    check(await page.waitForSelector('#receiptDialog[open]', { timeout: 8000 }).then(() => true).catch(() => false), '23) con la opción prendida sí sale la ventana');
+    await page.evaluate(() => { document.querySelectorAll('dialog[open]').forEach((d) => d.close()); state.settings.closedSaleDialog = false; show('pos'); });
+    await call('save_settings', { ...before23.settings, closedSaleDialog: false }, t23);
+    check((await stock('BEB-0001')) === 5, '23) esa venta también descuenta exacto (6 -> 5)');
+    // j) farmacia: la pantalla queda con los mismos lotes que la base
+    await call('pharmacy_set', { enabled: true }, t23);
+    await call('movement', { type: 'entrada_compra', sku: 'GRA-0001', quantity: 4, lot: 'L23', expiry: new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10), reason: 'Compra' }, t23);
+    await page.evaluate(() => loadData());
+    await tapProduct(page, 'GRA-0001');
+    await page.keyboard.press('F9');
+    await page.waitForSelector('#view-checkout:not(.hide)');
+    await page.waitForTimeout(150);
+    await page.evaluate(() => { const l = state.cart.find((x) => x.sku === 'GRA-0001'); if (l) l.qty = 8; renderCart(); updatePaymentAmountUi(); updateCheckoutTotals(); });
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 8000 }).catch(() => {});
+    const d23 = await call('data', {}, t23);
+    const lotDb = (d23.lots || []).filter((l) => l.sku === 'GRA-0001').map((l) => [l.lot || l.code || l.id, Number(l.qty)]);
+    const lotScreen = await page.evaluate(() => (state.lots || []).filter((l) => l.sku === 'GRA-0001').map((l) => [l.lot || l.code || l.id, Number(l.qty)]));
+    check((await stock('GRA-0001')) === 2 && JSON.stringify(lotDb) === JSON.stringify(lotScreen) && lotDb.length === 1 && lotDb[0][1] === 2, '23) farmacia: sale primero lo sin lote y la pantalla tiene los mismos lotes que la base', JSON.stringify([lotDb, lotScreen]));
+    // k) lo que ya había queda intacto (solo bajó lo vendido)
+    const after23 = await call('data', {}, t23);
+    const same23 = before23.products.every((p) => { const q = after23.products.find((x) => x.sku === p.sku); return q && q.name === p.name && q.barcode === p.barcode && Number(q.price) === Number(p.price); });
+    check(same23 && after23.products.length === before23.products.length, '23) nombres, códigos y precios de lo que ya había quedan intactos');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // Rapidez del cobro con volumen tipo DELFOS (500 productos y 7,000 ventas)
+    console.log('\n23b) Rapidez: cobrar con 500 productos y 7,000 ventas');
+    await call('__test_reset');
+    for (let i = 0; i < 500; i++) await call('__test_put_product', product('V' + (1000 + i), String(7500000000000 + i), 'Producto ' + i, 10, 50));
+    await call('__test_bulk_sales', { n: 7000 });
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await login(page);
+    await openCash(page).catch(() => {});
+    const times23 = [];
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.type(String(7500000000003 + i)); await page.keyboard.press('Enter');
+      await page.waitForFunction(() => state.cart.length === 1, null, { timeout: 8000 });
+      await page.keyboard.press('F9');
+      await page.waitForSelector('#view-checkout:not(.hide)');
+      await page.waitForTimeout(100);
+      const t = Date.now();
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#lastSaleBox:not(.hide)', { timeout: 15000 });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      times23.push(Date.now() - t);
+    }
+    check(Math.max(...times23) < 600, `23b) de Enter a poder escanear otra vez: ${JSON.stringify(times23)} ms`);
+    check((await stock('V1003')) === 49 && (await stock('V1004')) === 49 && (await stock('V1005')) === 49, '23b) cada venta descontó exacto (50 -> 49)');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // v0.2.24: rediseño de pantallas. Solo cambia cómo se ve y cómo se llega; las reglas del inventario no cambian.
+    console.log('\n24) Rediseño: Inicio, Configuración, Productos, Entradas y salidas, Conteo, Kardex y Corte');
+    await seed([
+      { ...product('BAJ-0001', '333', 'Papas baja', 15, 1), minStock: 2 },
+      { ...product('CER-0001', '444', 'Chicle sin', 5, 0), minStock: 1 },
+    ]);
+    const boss24 = await call('login', { code: '1234' });
+    await call('save_user', { username: '2001', password: '2001', displayName: 'Ana', role: 'cajero' }, boss24.sessionToken);
+    await call('open_cash_register', { openingAmount: 100 }, boss24.sessionToken);
+    await call('checkout', { clientId: 'S24-A', items: [{ sku: 'BEB-0001', qty: 2 }], payments: { Efectivo: 25 } }, boss24.sessionToken);
+    const s24b = await call('checkout', { clientId: 'S24-B', items: [{ sku: 'P1759000000000ABC', qty: 1 }], payments: { Efectivo: 18 } }, boss24.sessionToken);
+    const s24bId = (s24b.sale && s24b.sale.id) || s24b.id || 'S24-B';
+    await call('cancel_sale', { id: s24bId }, boss24.sessionToken);
+    const snap24 = async () => Object.fromEntries((await dataNow()).products.map((p) => [p.sku, [p.name, p.barcode, p.stock]]));
+    const before24 = await snap24();
+    ({ page, errors, context } = await newPage(browser));
+    await page.evaluate(fakePrint);
+    await page.fill('#authCode', '1234');
+    await page.press('#authCode', 'Enter');
+    await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    // v0.2.28: al entrar se ve Venta; Venta va primero en el menú y el ticket queda a la izquierda
+    check(await page.evaluate(() => state.view === 'pos'), '24) v0.2.28 al entrar se ve Venta');
+    {
+      const lay = await page.evaluate(() => ({ nav: [...document.querySelectorAll('#nav button')].map((b) => b.dataset.view), cart: document.querySelector('#view-pos .cart').getBoundingClientRect().left, prod: document.querySelector('#view-pos .sale-panel').getBoundingClientRect().left, scan: document.activeElement && document.activeElement.id }));
+      check(lay.nav[0] === 'pos' && lay.nav[1] === 'home', '24) v0.2.28 en el menú lateral va primero Venta y luego Inicio', JSON.stringify(lay.nav));
+      check(lay.cart < lay.prod, '24) v0.2.28 en la PC el ticket queda a la izquierda y los productos a la derecha', JSON.stringify(lay));
+    }
+    await page.evaluate(() => navTo('home'));
+    {
+      // v0.2.25: en la PC nada cambia: menú lateral, licencia en la esquina y el total dentro del ticket
+      const pc = await page.evaluate(() => { window.placeLicenseBadge && placeLicenseBadge(); const b = document.getElementById('licenseBadge'); return { w: document.querySelector('header').getBoundingClientRect().width, body: !b || b.parentNode === document.body, foot: getComputedStyle(document.querySelector('#view-pos .cart-foot')).position }; });
+      check(pc.w <= 100 && pc.body && pc.foot !== 'fixed', '24) v0.2.25 la vista de PC queda igual (menú lateral, licencia en la esquina, total dentro del ticket)', JSON.stringify(pc));
+    }
+    await page.waitForSelector('#homeSoldToday', { timeout: 4000 });
+    const sold24 = await page.locator('#homeSoldToday').innerText();
+    check(/\$25\.00/.test(sold24), '24) Inicio: "Vendido hoy" no suma la venta cancelada ($25.00)', sold24);
+    check(/\$125\.00/.test(await page.locator('#homeCash').innerText()), '24) Inicio: efectivo en caja = fondo $100 + $25', await page.locator('#homeCash').innerText());
+    check(/Utilidad/.test(await page.locator('#homeBox').innerText()), '24) Inicio: el administrador ve la utilidad');
+    check((await page.locator('#homeLowCount').innerText()).includes('2'), '24) Inicio: "Por acabarse" cuenta los 2 productos bajos', await page.locator('#homeLowCount').innerText());
+    // Configuración: grupos y buscador
+    await page.evaluate(() => show('design'));
+    check((await page.locator('#view-design .hub-tile').count()) > 8, '24) Configuración muestra los accesos por grupos');
+    await page.fill('#hubSearch', 'kardex');
+    await page.dispatchEvent('#hubSearch', 'input');
+    check((await page.locator('#view-design .hub-tile:not(.hub-off):not(.hide)').count()) === 1, '24) el buscador de Configuración deja solo "Kardex"');
+    await page.fill('#hubSearch', 'zzzz');
+    await page.dispatchEvent('#hubSearch', 'input');
+    check(await page.locator('#hubEmpty').isVisible(), '24) si no encuentra nada lo dice');
+    await page.fill('#hubSearch', '');
+    await page.dispatchEvent('#hubSearch', 'input');
+    // Productos: filtros
+    await page.evaluate(() => show('products'));
+    await page.click('[data-pfilter="out"]');
+    let pt24 = await page.locator('#productsTable').innerText();
+    check(/Chicle sin/.test(pt24) && !/Agua/.test(pt24), '24) Productos: "Sin existencia" filtra bien');
+    await page.click('[data-pfilter="low"]');
+    pt24 = await page.locator('#productsTable').innerText();
+    check(/Papas baja/.test(pt24) && /Chicle sin/.test(pt24) && !/Agua/.test(pt24), '24) Productos: "Por acabarse" filtra bien');
+    await page.click('[data-pfilter="all"]');
+    // Kardex desde Productos y rangos rápidos
+    await page.click('[data-kardex="BEB-0001"]');
+    await page.waitForFunction(() => state.view === 'kardex' && document.querySelectorAll('#kardexTable tbody tr').length > 0, null, { timeout: 6000 }).catch(() => {});
+    check(/Venta/.test(await page.locator('#kardexTable').innerText().catch(() => '')), '24) "Ver kardex" desde Productos abre el kardex de ese producto');
+    await page.click('[data-krange="today"]');
+    await page.waitForTimeout(600);
+    check(/Venta/.test(await page.locator('#kardexTable').innerText()), '24) Kardex: "Hoy" muestra la venta de hoy');
+    check(/Agua/.test(await page.locator('#kardexSummary').innerText()), '24) Kardex: el resumen dice de qué producto es');
+    // Entradas y salidas: escanear (con ceros), vista previa, Enter guarda y regresa al escáner
+    await page.evaluate(() => { show('movements'); setMoveType('entrada_compra'); });
+    await page.fill('#moveScan', '0333');
+    await page.press('#moveScan', 'Enter');
+    await page.waitForFunction(() => document.getElementById('moveSku').value === 'BAJ-0001', null, { timeout: 4000 }).catch(() => {});
+    check(await page.evaluate(() => document.getElementById('moveSku').value === 'BAJ-0001'), '24) Entradas: el código con ceros (0333) encuentra el producto');
+    await page.fill('#moveQty', '4');
+    await page.dispatchEvent('#moveQty', 'input');
+    check(/de 1 a 5/.test(await page.locator('#movePreview').innerText()), '24) Entradas: dice "La existencia pasa de 1 a 5"');
+    await page.press('#moveQty', 'Enter');
+    await page.waitForFunction(() => /Papas baja/.test(document.getElementById('moveResult')?.textContent || ''), null, { timeout: 6000 }).catch(() => {});
+    check((await stock('BAJ-0001')) === 5, '24) Entradas: Enter guarda la entrada (1 -> 5)');
+    check(await page.evaluate(() => document.activeElement?.id === 'moveScan' && !document.getElementById('moveSku').value), '24) Entradas: después de guardar el cursor vuelve al escáner');
+    await page.evaluate(() => setMoveType('salida_manual'));
+    await page.click('[data-reason="Consumo interno"]');
+    check((await page.locator('#moveReason').inputValue()) === 'Consumo interno', '24) Salidas: los motivos rápidos llenan el motivo');
+    // Conteo: solo cambian los productos contados; se puede pausar
+    await page.evaluate(() => { localStorage.removeItem('tp_count_draft_v1'); state.countDraft = undefined; show('counts'); });
+    await page.click('#startInventoryBtn');
+    for (const [code, n] of [['111', 7], ['0222', 5]]) {
+      await page.fill('#countScan', code);
+      await page.press('#countScan', 'Enter');
+      await page.waitForTimeout(150);
+      await page.keyboard.type(String(n));
+      await page.keyboard.press('Enter');
+    }
+    check(/^2 de/.test((await page.locator('#countProgress').innerText()).trim()), '24) Conteo: escanear y escribir avanza el conteo (2 de …)', await page.locator('#countProgress').innerText());
+    check(/1 cuadran/.test(await page.locator('#countProgress').innerText()) && /1 faltan/.test(await page.locator('#countProgress').innerText()), '24) Conteo: marca lo que cuadra y lo que falta');
+    await page.click('#pauseCountBtn');
+    await page.waitForTimeout(300);
+    check((await stock('BEB-0001')) === 8, '24) Conteo: pausar no cambia la existencia');
+    await page.evaluate(() => { state.countDraft = undefined; show('counts'); });
+    check(/^2 de/.test((await page.locator('#countProgress').innerText()).trim()), '24) Conteo: al volver sigue donde se quedó');
+    await page.click('#saveInventoryBtn');
+    await page.waitForSelector('#confirmDialog[open]', { timeout: 4000 }).catch(() => {});
+    const conf24 = await page.locator('#confirmMessage').innerText().catch(() => '');
+    check(/Contaste 2 de/.test(conf24) && /sin contar no cambian/.test(conf24), '24) Conteo: antes de aplicar muestra el resumen', conf24);
+    await page.click('#acceptConfirmBtn');
+    await page.waitForFunction(() => state.view === 'count-history', null, { timeout: 8000 }).catch(() => {});
+    const after24 = await snap24();
+    check(after24['BEB-0001'][2] === 7 && after24['P1759000000000ABC'][2] === 5, '24) Conteo: se ajustan solo los contados (Agua 8 -> 7, Refresco queda en 5)');
+    check(after24['BAJ-0001'][2] === 5 && after24['GRA-0001'][2] === before24['GRA-0001'][2] && after24['CER-0001'][2] === 0, '24) Conteo: los no contados quedan igual');
+    check(Object.keys(before24).every((k) => after24[k] && after24[k][0] === before24[k][0] && after24[k][1] === before24[k][1]), '24) nombres y códigos de todos los productos quedan intactos');
+    // Corte: efectivo esperado grande, sin la venta cancelada
+    await page.evaluate(() => show('cashcut'));
+    check((await page.locator('#cutCashExpected').innerText()).includes('$125.00'), '24) Corte: "Efectivo que debe haber" = $125.00 (sin la venta cancelada)', await page.locator('#cutCashExpected').innerText());
+    const met24 = await page.locator('#cashCutMetrics').innerText();
+    check(/\$25\.00/.test(met24) && /Canceladas\s*1/i.test(met24.replace(/\n/g, ' ')), '24) Corte: Vendido $25.00 y 1 cancelada aparte', met24.replace(/\s+/g, ' '));
+    check(/Utilidad/i.test(met24), '24) Corte: el administrador ve la utilidad');
+    check(/Agua/.test(await page.locator('#cashCutDetail').innerText()) && /111/.test(await page.locator('#cashCutDetail').innerText()), '24) Corte: productos vendidos con nombre y código');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+    // Cajero: Inicio sin utilidad; escanear en Inicio lleva a Venta con el producto
+    ({ page, errors, context } = await newPage(browser));
+    await page.fill('#authCode', '2001');
+    await page.press('#authCode', 'Enter');
+    await page.waitForFunction(() => !document.body.classList.contains('locked'), null, { timeout: 8000 });
+    check(await page.evaluate(() => state.view === 'pos'), '24) v0.2.28 el cajero también entra directo a Venta');
+    await page.evaluate(() => navTo('home'));
+    await page.waitForSelector('#homeSoldToday', { timeout: 4000 });
+    check(!/Utilidad/.test(await page.locator('#homeBox').innerText()), '24) Inicio: el cajero NO ve la utilidad');
+    await page.evaluate(() => show('cashcut'));
+    check(!/Utilidad/i.test(await page.locator('#cashCutMetrics').innerText()), '24) Corte: el cajero NO ve la utilidad');
+    await page.evaluate(() => show('home'));
+    await page.waitForTimeout(200);
+    await page.keyboard.type('111');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => state.view === 'pos' && state.cart.some((l) => l.sku === 'BEB-0001'), null, { timeout: 4000 }).catch(() => {});
+    check(await page.evaluate(() => state.view === 'pos' && state.cart.some((l) => l.sku === 'BEB-0001')), '24) escanear en Inicio lleva a Venta con el producto en el ticket');
+    check((await stock('BEB-0001')) === 7, '24) escanear no descuenta hasta cobrar');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // 25) v0.2.26: acceso, temas, casilla de farmacia por licencia y pantallas rediseñadas (solo pantalla)
+    await call('__test_reset', {});
+    await seed();
+    const before25 = {};
+    for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); before25[sku] = [p.name, p.barcode, p.stock]; }
+    ({ page, errors, context } = await newPage(browser));
+    check(await page.locator('#authExitBtn').isVisible() && !(await page.locator('#authExitBtn').evaluate((b) => b.classList.contains('danger'))), '25) acceso: "Cerrar la aplicación" es un enlace discreto, no un botón rojo');
+    await page.click('[data-key="1"]'); await page.click('[data-key="2"]'); await page.click('[data-key="back"]');
+    check((await page.locator('#authCode').inputValue()) === '1', '25) acceso: ⌫ borra solo el último número');
+    await page.click('[data-key="clear"]');
+    check((await page.locator('#authCode').inputValue()) === '', '25) acceso: C limpia todo');
+    await login(page);
+    await openCash(page);
+    await page.evaluate(() => show('design'));
+    check((await page.locator('#view-design #logoutBtn').count()) === 0, '25) Configuración ya no tiene un segundo "Salir"');
+    // tema: sin licencia de farmacia la caja queda con Tienda
+    check(await page.evaluate(() => themeOf({ ...DEFAULT_SETTINGS, ...state.settings }) === 'tienda'), '25) sin farmacia en la licencia, el tema es Tienda');
+    await page.evaluate(() => show('personalization'));
+    await page.click('[data-design-tab="colors"]');
+    await page.click('#themePicker [data-theme="cafeteria"]');
+    check(/\$128\.50/.test(await page.locator('#themePreview').innerText()), '25) Apariencia: la vista previa se dibuja');
+    await page.click('#designForm button[type="submit"]').catch(() => page.evaluate(() => document.getElementById('designForm').requestSubmit()));
+    await page.waitForTimeout(500);
+    const set25 = await page.evaluate(async () => (await backend('data', {})).settings || {});
+    check(set25.theme === 'cafeteria' && set25.accent === '#9a3412', '25) elegir Cafetería guarda el tema y sus colores', JSON.stringify({ t: set25.theme, a: set25.accent }));
+    check(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === '#9a3412'), '25) el tema se aplica en toda la caja');
+    // Ventas: buscar, filtros y detalle del ticket
+    await page.evaluate(() => show('pos'));
+    await page.keyboard.type('111'); await page.keyboard.press('Enter');
+    await page.waitForFunction(() => state.cart.length > 0, null, { timeout: 4000 });
+    await pay(page);
+    await page.waitForTimeout(600);
+    await page.evaluate(() => show('sales'));
+    await page.click('[data-squick="0"]');
+    await page.waitForTimeout(300);
+    check(/Tickets\s*1/.test((await page.locator('#salesSummary').innerText()).replace(/\n/g, ' ')), '25) Ventas: "Hoy" muestra 1 ticket', await page.locator('#salesSummary').innerText());
+    await page.click('[data-sale-row]');
+    check(/Agua/.test(await page.locator('#saleDetail').innerText()) && (await page.locator('#saleDetail [data-sd-print]').count()) === 1, '25) Ventas: tocar un ticket muestra sus productos con Reimprimir');
+    await page.click('[data-spay="__cancel"]');
+    check((await page.locator('[data-sale-row]').count()) === 0, '25) Ventas: el filtro "Canceladas" no muestra ventas pagadas');
+    await page.click('[data-spay=""]');
+    const stock25 = await stock('BEB-0001');
+    check(stock25 === before25['BEB-0001'][2] - 1, '25) la venta descontó exacto 1 pieza', `${before25['BEB-0001'][2]} -> ${stock25}`);
+    // Reportes
+    await page.evaluate(() => show('reports'));
+    check((await page.locator('#reportMetrics .rmetric').count()) === 4, '25) Reportes: 4 tarjetas de resumen');
+    await page.fill('#reportSearch', 'agua');
+    await page.waitForTimeout(200);
+    check((await page.locator('#inventoryReport tbody tr').count()) === 1, '25) Reportes: el buscador filtra el inventario');
+    await page.check('#reportFull');
+    check(/IVA compra/i.test(await page.locator('#inventoryReport').innerText()), '25) Reportes: "Más columnas" muestra IVA');
+    await page.click('[data-rtab="range"]'); await page.click('[data-rquick="today"]');
+    check(/Total vendido/.test(await page.locator('#rangeReportResult').innerText()), '25) Reportes: "Hoy" genera el reporte por fecha');
+    // Usuarios: el PIN no se ve a simple vista
+    await page.evaluate(() => show('users'));
+    const users25 = await page.locator('#usersTable').innerText();
+    check(!/1234/.test(users25) && /••••/.test(users25), '25) Usuarios: el PIN se oculta');
+    await page.click('#userNewBtn');
+    check(await page.locator('#userDrawer').isVisible(), '25) Usuarios: "Nuevo usuario" abre el formulario');
+    await page.fill('#userDisplayName', 'Prueba 25'); await page.fill('#userPassword', '7725'); await page.selectOption('#userRole', 'cajero');
+    await page.click('#userForm button.green');
+    await page.waitForTimeout(600);
+    check(/Prueba 25/.test(await page.locator('#usersTable').innerText()), '25) Usuarios: se da de alta un usuario');
+    // Permisos: los interruptores guardan
+    await page.evaluate(() => show('permissions'));
+    await page.locator('[data-perm="cajero:counts"]').evaluate((el) => { el.checked = true; });
+    await page.click('#savePermissionsBtn');
+    await page.waitForTimeout(500);
+    check(await page.evaluate(() => !!state.rolePermissions?.cajero?.counts), '25) Permisos: el interruptor del cajero se guarda');
+    // Diagnóstico: resumen arriba, solo lectura
+    await page.evaluate(() => openDiagnostics());
+    await page.waitForSelector('#diagDialog[open]', { timeout: 5000 });
+    check(/por revisar|Todo en orden/.test(await page.locator('#diagBody .diag-summary').innerText()), '25) Diagnóstico: resumen arriba');
+    await page.click('#closeDiagBtn');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+    // Farmacia encendida por licencia: casilla con palomita y tema Farmacia si nunca eligió uno
+    await call('__test_reset', {});
+    await seed();
+    await call('__test_license', { days: 30, modules: ['farmacia'] });
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await page.waitForTimeout(300);
+    check(await page.evaluate(() => state.pharmacyLicense === true), '25) la caja sabe que la licencia trae farmacia');
+    check(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toLowerCase() === '#0f766e'), '25) sin tema elegido y con farmacia en la licencia, se ve el tema Farmacia');
+    check(!(await page.evaluate(async () => ((await backend('data', {})).settings || {}).theme)), '25) ese tema no se guarda solo (lo guardado no cambia)');
+    await page.evaluate(() => show('expiry'));
+    await page.waitForTimeout(300);
+    const box25 = page.locator('#pharmacyToggle');
+    check((await box25.isChecked().catch(() => false)) && (await box25.isDisabled().catch(() => false)), '25) Caducidades: la casilla sale con palomita y bloqueada');
+    check(/Licencias \(panel\)/.test(await page.locator('#view-expiry').innerText()), '25) Caducidades: dice "Encendida desde Licencias (panel)"');
+    for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); check(p.name === before25[sku][0] && p.barcode === before25[sku][1] && p.stock === before25[sku][2], `25) ${sku}: nombre, código y existencia intactos`); }
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // 26) v0.2.27: secciones abiertas, borradores y farmacia (lleva caducidad, ingrediente, equivalentes)
+    console.log('\n26) v0.2.27: secciones abiertas, borradores y farmacia');
+    await seed();
+    const snap26 = async () => { const o = {}; for (const sku of ['BEB-0001', 'P1759000000000ABC', 'GRA-0001']) { const p = await call('__test_get_product', { sku }); o[sku] = [p.name, p.barcode, p.stock]; } return o; };
+    const before26 = await snap26();
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(() => { show('products'); openNewProduct(); });
+    check(await page.locator('#presentationInput').isVisible() && await page.locator('#descriptionInput').isVisible() && (await page.locator('details#productMore').count()) === 0, '26) Productos: "Más datos" se ve completo, sin desplegar');
+    check(await page.locator('#productPharma').isHidden(), '26) sin modo farmacia no aparece nada de farmacia en el producto');
+    // borrador de un producto nuevo
+    await page.fill('#barcodeInput', '990026');
+    await page.fill('#nameInput', 'Borrador 26');
+    await page.fill('#priceInput', '15');
+    await page.fill('#stockInput', '4');
+    await page.evaluate(() => { const c = [...document.getElementById('categoryInput').options].find((o) => o.value); document.getElementById('categoryInput').value = c.value; document.getElementById('categoryInput').dispatchEvent(new Event('change', { bubbles: true })); });
+    await page.evaluate(() => show('pos'));
+    await page.waitForTimeout(200);
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#nameInput').inputValue()) === 'Borrador 26' && await page.locator('#draftBanner').isVisible(), '26) salir a cobrar y volver: el producto nuevo sigue ahí como borrador');
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Borrador 26'))), '26) el borrador no da de alta nada solo');
+    await page.reload();
+    await login(page);
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#nameInput').inputValue()) === 'Borrador 26' && (await page.locator('#stockInput').inputValue()) === '4', '26) el borrador aguanta cerrar y abrir la app');
+    await page.click('#productForm button.green');
+    await page.waitForFunction(() => state.products.some((p) => p.name === 'Borrador 26'), null, { timeout: 5000 }).catch(() => {});
+    const b26 = await page.evaluate(() => state.products.find((p) => p.name === 'Borrador 26'));
+    check(!!b26 && b26.stock === 4 && b26.barcode === '990026', '26) al guardar el borrador se da de alta con su existencia (4)');
+    check(await page.evaluate(() => localStorage.getItem('tp_product_draft_v1') === null), '26) al guardar, el borrador se borra');
+    // una edición NO se guarda al salir (regla de la v0.2.12)
+    await page.evaluate(() => editProduct('BEB-0001'));
+    await page.fill('#nameInput', 'Cambio 26 sin guardar');
+    await page.evaluate(() => show('pos'));
+    await page.evaluate(() => show('products'));
+    await page.waitForTimeout(200);
+    check(!(await page.locator('#editingSku').inputValue()) && (await page.locator('#nameInput').inputValue()) !== 'Cambio 26 sin guardar' && (await call('__test_get_product', { sku: 'BEB-0001' })).name === 'Agua', '26) una edición sin guardar se cancela al salir y no cambia el producto');
+    await page.evaluate(() => openNewProduct());
+    check(!(await page.locator('#nameInput').inputValue()) && !(await page.locator('#editingSku').inputValue()), '26) Editar → salir → Nuevo producto abre vacío (no pisa a otro)');
+    await page.evaluate(() => closeProductForm());
+    // Entradas y salidas: lista abierta y borrador
+    await page.evaluate(() => { show('movements'); setMoveType('entrada_compra'); });
+    check(await page.locator('#moveSku').isVisible() && (await page.locator('details#movePickList').count()) === 0, '26) Entradas: "Elegir de la lista por categoría" se ve sin desplegar');
+    await page.evaluate(() => selectMoveProduct('BEB-0001'));
+    check(await page.locator('#moveExpiryAsk').isHidden(), '26) sin modo farmacia no se pregunta por caducidad');
+    await page.fill('#moveQty', '2');
+    await page.evaluate(() => show('pos'));
+    await page.reload();
+    await login(page);
+    await page.evaluate(() => show('movements'));
+    await page.waitForTimeout(300);
+    check((await page.locator('#moveSku').inputValue()) === 'BEB-0001' && (await page.locator('#moveQty').inputValue()) === '2', '26) Entradas: lo que estabas registrando sigue ahí después de salir y reabrir');
+    check((await stock('BEB-0001')) === 10, '26) el borrador de la entrada no mueve la existencia');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(700);
+    check((await stock('BEB-0001')) === 12 && await page.evaluate(() => localStorage.getItem('tp_move_draft_v1') === null), '26) al guardar entra exacto (10 → 12) y el borrador se borra');
+    check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
+    await context.close();
+
+    // farmacia
+    await seed([
+      { ...product('EQ-0001', '7501000026001', 'Tempra 500', 0, 0), category: 'Analgésicos', price: 58, ingredient: 'Paracetamol' },
+      { ...product('EQ-0002', '7501000026002', 'Paracetamol genérico', 22, 3), category: 'Analgésicos', ingredient: 'paracetamol ' },
+      { ...product('EQ-0003', '7501000026003', 'Gasas', 30, 2), category: 'Curación' },
+    ]);
+    const before26b = await snap26();
+    const t26 = (await call('login', { code: '1234' })).sessionToken;
+    await call('pharmacy_set', { enabled: true }, t26);
+    ({ page, errors, context } = await newPage(browser));
+    await login(page);
+    await openCash(page).catch(() => {});
+    await page.evaluate(() => { window.__TAURI__.shell = { open: (u) => { window.__opened = u; } }; show('products'); openNewProduct(); });
+    check(await page.locator('#productPharma').isVisible(), '26) con farmacia el producto muestra "¿Lleva caducidad?" e ingrediente');
+    await page.fill('#barcodeInput', '7501000026010');
+    await page.fill('#nameInput', 'Paracetamol 750');
+    await page.fill('#priceInput', '40');
+    await page.fill('#stockInput', '5');
+    await page.fill('#ingredientInput', 'Paracetamol');
+    await page.evaluate(() => { document.getElementById('categoryInput').value = [...document.getElementById('categoryInput').options].find((o) => o.value).value; });
+    await page.click('#productForm button.green');
+    await page.waitForTimeout(400);
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Paracetamol 750'))), '26) sin contestar "¿Lleva caducidad?" no se da de alta');
+    await page.click('#expiryModeChips [data-exp="si"]');
+    check(await page.locator('#productLot').isVisible() && await page.locator('#productExpiry').isVisible(), '26) con "Sí" y existencia inicial pide lote y caducidad');
+    await page.click('#productForm button.green');
+    await page.waitForTimeout(400);
+    check(!(await page.evaluate(() => state.products.some((p) => p.name === 'Paracetamol 750'))), '26) sin lote ni caducidad no se da de alta');
+    await page.fill('#productLot', 's/l');
+    await page.fill('#productExpiry', '2030-05-31');
+    await page.click('#productForm button.green');
+    await page.waitForFunction(() => state.products.some((p) => p.name === 'Paracetamol 750'), null, { timeout: 5000 }).catch(() => {});
+    const np26 = await page.evaluate(() => { const p = state.products.find((x) => x.name === 'Paracetamol 750'); return p && { sku: p.sku, stock: p.stock, mode: p.expiryMode, ing: p.ingredient, lots: lotsOf(p.sku).map((l) => [l.lot, l.expiry, l.qty]) }; });
+    check(np26 && np26.stock === 5 && np26.mode === 'si' && np26.ing === 'Paracetamol' && JSON.stringify(np26.lots) === JSON.stringify([['S/L', '2030-05-31', 5]]), '26) el alta guarda la existencia (5) en el lote S/L con su caducidad, el ingrediente y "lleva caducidad"', JSON.stringify(np26));
+    // buscar información (Google con nombre e ingrediente)
+    await page.evaluate((sku) => editProduct(sku), np26.sku);
+    await page.click('#productInfoBtn');
+    const url26 = await page.evaluate(() => window.__opened || '');
+    check(url26.startsWith('https://www.google.com/search?q=') && /Paracetamol%20750/.test(url26) && /medicamento/.test(url26), '26) "Buscar información" abre Google con el nombre y el ingrediente', url26);
+    await page.evaluate(() => closeProductForm());
+    // búsqueda por ingrediente y equivalentes
+    await page.evaluate(() => show('pos'));
+    await page.fill('#saleSearchInput', 'PARACETAMOL');
+    await page.dispatchEvent('#saleSearchInput', 'input');
+    await page.waitForTimeout(200);
+    check((await page.locator('#saleSearchResults [data-add="EQ-0001"]').count()) === 1 && (await page.locator('#saleSearchResults [data-add="EQ-0002"]').count()) === 1 && (await page.locator('#saleSearchResults [data-add="EQ-0003"]').count()) === 0, '26) Venta: buscar el ingrediente encuentra sus productos');
+    await page.fill('#saleSearchInput', '');
+    await page.dispatchEvent('#saleSearchInput', 'input');
+    await page.evaluate(() => addSkuToCart('EQ-0002'));
+    await page.waitForTimeout(200);
+    const eq26 = await page.locator('#equivBox').innerText().catch(() => '');
+    check(await page.locator('#equivBox').isVisible() && /Paracetamol 750/.test(eq26) && !/Tempra/.test(eq26) && /no significa misma dosis/.test(eq26), '26) Equivalentes: muestra solo los que tienen existencia, con la nota de dosis', eq26.replace(/\s+/g, ' '));
+    await page.evaluate(() => addSkuToCart('EQ-0001'));
+    await page.waitForSelector('#noStockDialog[open]', { timeout: 4000 });
+    check(/Paracetamol genérico/.test(await page.locator('#noStockEquiv').innerText()) && await page.locator('#noStockAsk').isVisible(), '26) "Sin existencia" ofrece los equivalentes con existencia y pregunta "¿lleva caducidad?"');
+    await page.click('[data-ns-exp="si"]');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForTimeout(400);
+    check((await stock('EQ-0001')) === 0 && await page.locator('#noStockDialog[open]').count() === 1, '26) "Sin existencia" con "Sí" no registra la entrada sin lote ni caducidad');
+    await page.fill('#noStockLot', 'T1');
+    await page.fill('#noStockExpiry', '2030-01-31');
+    await page.click('#noStockForm button[type="submit"]');
+    await page.waitForTimeout(800);
+    check((await stock('EQ-0001')) === 1 && (await call('__test_get_product', { sku: 'EQ-0001' })).expiryMode === 'si', '26) con lote y caducidad entra exacto (0 → 1) y queda "lleva caducidad"');
+    if (await page.locator('#lowStockDialog[open]').count()) await page.click('#lowStockOkBtn');
+    // "No lleva": entra sin lote y ya no vuelve a preguntar
+    await page.evaluate(() => { show('movements'); setMoveType('entrada_compra'); selectMoveProduct('EQ-0003'); });
+    await page.fill('#moveQty', '4');
+    await page.click('[data-move-exp="no"]');
+    check(await page.locator('#moveLot').isHidden(), '26) con "No lleva" no se piden lote ni caducidad');
+    await page.click('#movementForm button.green:not([data-move])');
+    await page.waitForTimeout(700);
+    check((await stock('EQ-0003')) === 6 && (await call('__test_get_product', { sku: 'EQ-0003' })).expiryMode === 'no', '26) entra exacto (2 → 6) y queda "no lleva caducidad"');
+    await page.evaluate(async () => { await loadData(); selectMoveProduct('EQ-0003'); });
+    check(await page.locator('#moveExpiryAsk').isHidden(), '26) la pregunta sale una sola vez');
+    const after26b = await snap26();
+    check(JSON.stringify(after26b) === JSON.stringify(before26b), '26) nombres, códigos y existencias de lo que ya había quedan intactos', JSON.stringify([before26b, after26b]));
+    check(JSON.stringify(before26) === JSON.stringify(before26b), '26) la semilla es la misma en las dos partes');
     check(errors.length === 0, 'sin errores de JavaScript', errors.join(' | '));
     await context.close();
   } finally {

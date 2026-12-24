@@ -1,6 +1,6 @@
 import type { Ctx } from '../main';
 import {
-  getPolicy, licRegisterPayment, licSetContact, licSetEnforce, licSetMinVersion, licUnlockCode, licUpsert,
+  getPolicy, licRegisterPayment, licSetContact, licSetEnforce, licSetMinVersion, licSetModules, licUnlockCode, licUpsert,
   listBusinesses, listLicenses, listPayments, type Business, type License,
 } from '../api';
 import { askConfirm, esc, fmtDate, fmtDateTime, fmtMoney, icon, openSheet, paintIcons, toast } from '../ui';
@@ -46,13 +46,15 @@ export async function renderLicencias(ctx: Ctx, el: HTMLElement) {
       <ul class="list card">${rows.map(({ b, l, st }) => `<li style="flex-wrap:wrap">
         <div class="grow">
           <div><b>${esc(b.name || b.license_key)}</b> <span class="pill ${PILL[st.state]}">${st.label}</span>
-            ${l ? `<span class="pill ${l.enforce ? 'bad' : 'off'}">${l.enforce ? 'Bloqueo encendido' : 'Bloqueo apagado'}</span>` : ''}</div>
+            ${l ? `<span class="pill ${l.enforce ? 'bad' : 'off'}">${l.enforce ? 'Bloqueo encendido' : 'Bloqueo apagado'}</span>` : ''}
+            ${l?.modules?.includes('farmacia') ? `<span class="pill ok">${icon('pill')} Farmacia</span>` : ''}</div>
           <div class="small muted">${esc(b.license_key)}${l ? ` · corte día ${l.cut_day} · ${fmtMoney(l.monthly_amount)} al mes · vigente hasta ${fmtDay(l.paid_until)}` : ''}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${l ? `<button class="btn primary" data-act="pay" data-id="${b.id}">${icon('check')} Registrar pago</button>
                  <button class="btn" data-act="code" data-id="${b.id}">${icon('key-round')} Código</button>
                  <button class="btn" data-act="enforce" data-id="${b.id}">${l.enforce ? 'Apagar bloqueo' : 'Encender bloqueo'}</button>
+                 ${l.modules ? `<button class="btn" data-act="pharmacy" data-id="${b.id}">${icon('pill')} ${l.modules.includes('farmacia') ? 'Apagar farmacia' : 'Encender farmacia'}</button>` : ''}
                  <button class="btn" data-act="history" data-id="${b.id}">Pagos</button>` : ''}
           <button class="btn" data-act="edit" data-id="${b.id}">${l ? 'Editar' : 'Definir licencia'}</button>
         </div>
@@ -146,6 +148,19 @@ const actions = {
       : `¿Apagar el bloqueo de ${b.name || b.license_key}?\n\nLa tienda solo verá avisos; nunca se suspenderá.`;
     if (!await askConfirm(msg)) return;
     try { await licSetEnforce(b.id, on); toast(on ? 'Bloqueo encendido' : 'Bloqueo apagado'); await redraw(); } catch (e) { toast((e as Error).message); }
+  },
+
+  // Módulo farmacia (lotes y caducidad). La caja lo recibe con su licencia firmada (cada 10 minutos).
+  async pharmacy(b: Business, l: License | null, redraw: Redraw) {
+    if (!l || !l.modules) return;
+    const on = !l.modules.includes('farmacia');
+    const name = b.name || b.license_key;
+    const msg = on
+      ? `¿Encender farmacia (lotes y caducidad) en ${name}?\n\nSus cajas lo reciben en unos 10 minutos si tienen internet y la versión 0.2.23 o más nueva. Las entradas pedirán lote y caducidad, y no se venderá lo caducado. El administrador de la caja no podrá apagarlo. No cambia productos, ventas ni existencias.`
+      : `¿Apagar farmacia en ${name}?\n\nLas entradas dejan de pedir lote y caducidad. Los lotes que ya registraron se quedan y lo caducado sigue sin venderse. Si alguien lo encendió a mano en la caja, sigue encendido ahí.`;
+    if (!await askConfirm(msg)) return;
+    const next = on ? [...l.modules, 'farmacia'] : l.modules.filter((m) => m !== 'farmacia');
+    try { await licSetModules(b.id, next); toast(on ? 'Farmacia encendida' : 'Farmacia apagada'); await redraw(); } catch (e) { toast((e as Error).message); }
   },
 
   async code(b: Business) {

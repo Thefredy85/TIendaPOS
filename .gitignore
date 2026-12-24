@@ -13,3 +13,4 @@ reportes/
 
 # Archivos locales del CLI de Supabase
 supabase/.temp/
+tests/celular-venta.png

@@ -419,6 +419,7 @@ fn normalize_base_settings(source: &Value) -> Value {
         let allowed = ["Arial", "Courier New", "Tahoma", "Verdana"];
         if allowed.contains(&s.as_str()) { s } else { fallback.to_string() }
     };
+    let theme = { let t = clean_text(g("theme")).to_lowercase(); if ["tienda", "farmacia", "cafeteria", "personalizado"].contains(&t.as_str()) { t } else { String::new() } };
     json!({
         "storeTitle": text_or("storeTitle", "Tienda de Conveniencia"),
         "storeSubtitle": text_or("storeSubtitle", "Venta, entradas, salidas, mermas, conteos y reportes"),
@@ -434,6 +435,8 @@ fn normalize_base_settings(source: &Value) -> Value {
         "bg": color_or(g("bg"), "#f2f4f1"),
         "panel": color_or(g("panel"), "#fffefb"),
         "soft": color_or(g("soft"), "#f8f1e7"),
+        // v0.2.26: tema de color elegido (vacio = la caja nunca eligio; la pantalla decide segun la licencia)
+        "theme": theme,
         "confirmPayLabel": text_or("confirmPayLabel", "Cobrar"),
         "ticketTitle": text_or("ticketTitle", "Ticket de venta"),
         "ticketFooter": text_or("ticketFooter", "Gracias por su compra"),
@@ -452,6 +455,8 @@ fn normalize_base_settings(source: &Value) -> Value {
         "ticketAutoPrint": truthy_opt(g("ticketAutoPrint")),
         "ticketPreviewBeforePrint": not_false(g("ticketPreviewBeforePrint")),
         "ticketShowReceiptDialog": not_false(g("ticketShowReceiptDialog")),
+        // v0.2.24: la ventana "Venta cerrada" ya no sale salvo que se pida (antes: ticketShowReceiptDialog)
+        "closedSaleDialog": truthy_opt(g("closedSaleDialog")),
         "cashCutTitle": text_or("cashCutTitle", "Corte de caja"),
         "cashCutFooter": text_or("cashCutFooter", "Corte generado por el sistema"),
         "cashCutFontFamily": font_or("cashCutFontFamily", "Arial"),
@@ -1221,7 +1226,12 @@ fn op_data(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &s
         "categories": categories, "units": units, "suppliers": suppliers, "presentations": presentations,
         "cashState": cash_state, "cashCuts": cash_cuts, "rolePermissions": perms,
         "historyFrom": since,
-        "summary": {"wasteMonth": waste_month}
+        "summary": {"wasteMonth": waste_month},
+        "pharmacy": pharmacy_enabled(conn),
+        "pharmacyLocal": get_item(conn, "pharmacy", "mode").map(|m| truthy_opt(m.get("enabled"))).unwrap_or(false),
+        "pharmacyLicense": license_modules(conn).iter().any(|m| m == "farmacia"),
+        "lots": all_lots_with_stock(conn),
+        "today": local_today()
     }))
 }
 
@@ -1559,6 +1569,24 @@ fn op_delete_catalog(conn: &Connection, sessions: &mut HashMap<String, Session>,
     Ok(json!({"ok": true}))
 }
 
+// v0.2.27: "¿Lleva caducidad?" de un producto (farmacia): "si", "no" o "" (sin definir).
+fn clean_expiry_mode(v: Option<&Value>) -> String {
+    let t = fold_text(&clean_text(v));
+    if t == "si" || t == "true" { "si".into() } else if t == "no" || t == "false" { "no".into() } else { String::new() }
+}
+
+fn fold_text(t: &str) -> String {
+    t.trim().to_lowercase().chars().map(|c| match c { 'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'ü' => 'u', _ => c }).collect()
+}
+
+// v0.2.27: un producto que lleva caducidad entra con lote y caducidad (en farmacia).
+fn require_lot_and_expiry(name: &str, lot: &str, expiry: &str) -> Result<(), String> {
+    if expiry.is_empty() || lot.is_empty() {
+        return Err(format!("LOTE_REQUERIDO: \"{}\" lleva caducidad: escribe el lote (o S/L si la caja no trae) y la fecha de caducidad.", name));
+    }
+    Ok(())
+}
+
 fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
     let user = current_user(true, conn, sessions, token)?.unwrap();
     assert_permission(conn, &user, "products")?;
@@ -1621,6 +1649,10 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
     let (cost_iva, cost_wo) = iva_parts(cost);
     let (price_iva, price_wo) = iva_parts(price);
     let stock = if let Some(e) = &existing { num_of(e.get("stock")) } else { num_of(rec.get("stock")) };
+    // v0.2.27: si la pantalla no los manda, un producto existente conserva los suyos
+    let keep = |key: &str| -> Option<Value> { if rec.get(key).is_some() { rec.get(key).cloned() } else { existing.as_ref().and_then(|e| e.get(key).cloned()) } };
+    let expiry_mode = clean_expiry_mode(keep("expiryMode").as_ref());
+    let ingredient: String = clean_text(keep("ingredient").as_ref()).chars().take(120).collect();
     let record = json!({
         "sku": sku,
         "barcode": barcode,
@@ -1634,7 +1666,8 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
         "costWithoutIva": cost_wo, "priceWithoutIva": price_wo,
         "stock": stock, "minStock": num_of(rec.get("minStock")),
         "description": clean_text(rec.get("description")),
-        "active": not_false(rec.get("active"))
+        "active": not_false(rec.get("active")),
+        "expiryMode": expiry_mode, "ingredient": ingredient
     });
     if let Some(e) = &existing {
         let existing_sku = clean_text(e.get("sku"));
@@ -1649,8 +1682,14 @@ fn op_save_product(conn: &Connection, sessions: &mut HashMap<String, Session>, t
         // alta: la existencia inicial deja su movimiento (quien y cuanto), todo junto o nada
         let initial = num_of(record.get("stock"));
         if initial < 0.0 { return Err("La existencia inicial no puede ser negativa".into()); }
+        // v0.2.27: en farmacia, un producto que lleva caducidad entra con su lote desde el alta
+        let lot_code = clean_lot_code(&clean_text(rec.get("lot")))?;
+        let expiry = clean_expiry(&clean_text(rec.get("expiry")))?;
+        let initial_lot = pharmacy_enabled(conn) && expiry_mode == "si" && initial > 0.0;
+        if initial_lot { require_lot_and_expiry(&clean_text(record.get("name")), &lot_code, &expiry)?; }
         all_or_nothing(conn, || {
             create_item(conn, "products", &sku, &record)?;
+            if initial_lot { lots_put(conn, &record, &lot_code, &expiry, initial)?; }
             // v0.2.19: toda alta queda registrada (con o sin existencia inicial)
             let reason = if initial > 0.0 { "Alta de producto con existencia inicial" } else { "Alta de producto" };
             record_product_move(conn, "alta_producto", &record, 0.0, initial, &user, reason)
@@ -1669,9 +1708,251 @@ fn op_delete_product(conn: &Connection, sessions: &mut HashMap<String, Session>,
     let before = num_of(product.get("stock"));
     all_or_nothing(conn, || {
         record_product_move(conn, "baja_producto", &product, before, 0.0, &user, "Producto eliminado")?;
+        // v0.2.23: sus lotes se van con el (la existencia queda en 0)
+        for l in lots_all_of(conn, &sku) { delete_item(conn, "lots", &clean_text(l.get("id")))?; }
         delete_item(conn, "products", &sku)
     })?;
     Ok(json!({"ok": true}))
+}
+
+// ---------- v0.2.23: lotes y caducidad (modulo farmacia) ----------
+// Regla: en un producto, la suma de sus lotes NUNCA pasa de su existencia. Lo que
+// sobra de la existencia es "Sin lote" (lo que habia antes de usar lotes y las
+// entradas que no dicen lote). La existencia del producto sigue siendo la que manda
+// (corte, panel, nube); los lotes solo la reparten. Un producto sin lotes guardados
+// funciona exactamente igual que antes, asi que las tiendas sin el modulo no cambian.
+// Los lotes viven solo en la caja (almacen "lots", que no sube a la nube todavia).
+
+const LOT_EPS: f64 = 1e-6;
+
+// Modulos que trae la licencia firmada (por ejemplo ["farmacia"]).
+fn license_modules(conn: &Connection) -> Vec<String> {
+    let signed = get_item(conn, "license", "signed");
+    let lic = signed.as_ref().and_then(|s| verify_license(&clean_text(s.get("payload")), &clean_text(s.get("signature"))));
+    lic.and_then(|l| l.get("modules").and_then(|v| v.as_array()).cloned())
+        .map(|a| a.iter().map(|x| clean_text(Some(x)).to_lowercase()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+// El modulo se prende con la licencia (panel) o, mientras se prueba, desde la caja.
+fn pharmacy_enabled(conn: &Connection) -> bool {
+    let local = get_item(conn, "pharmacy", "mode").map(|m| truthy_opt(m.get("enabled"))).unwrap_or(false);
+    local || license_modules(conn).iter().any(|m| m == "farmacia")
+}
+
+fn lots_all_of(conn: &Connection, sku: &str) -> Vec<Value> {
+    let mut stmt = match conn.prepare("SELECT data FROM store_data WHERE store = 'lots' AND json_extract(data, '$.sku') = ?1") {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let rows = match stmt.query_map(params![sku], |r| r.get::<_, String>(0)) { Ok(r) => r, Err(_) => return vec![] };
+    let mut out: Vec<Value> = rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str::<Value>(&s).ok()).collect();
+    // primero el que caduca antes; los que no tienen fecha al final
+    out.sort_by(|a, b| lot_order_key(a).cmp(&lot_order_key(b)));
+    out
+}
+
+// Lotes con piezas, ordenados por caducidad.
+fn lots_of(conn: &Connection, sku: &str) -> Vec<Value> {
+    lots_all_of(conn, sku).into_iter().filter(|l| num_of(l.get("qty")) > LOT_EPS).collect()
+}
+
+fn lot_order_key(l: &Value) -> (String, String) {
+    let e = clean_text(l.get("expiry"));
+    (if e.is_empty() { "9999-99-99".to_string() } else { e }, clean_text(l.get("createdAt")))
+}
+
+fn lots_total(lots: &[Value]) -> f64 {
+    lots.iter().map(|l| num_of(l.get("qty"))).sum()
+}
+
+fn local_today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn clean_expiry(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() { return Ok(String::new()); }
+    chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .map_err(|_| "La fecha de caducidad no es válida.".to_string())
+}
+
+fn clean_lot_code(raw: &str) -> Result<String, String> {
+    let t = raw.trim().to_uppercase();
+    if t.chars().count() > 40 { return Err("El lote es muy largo (máximo 40 caracteres).".into()); }
+    Ok(t)
+}
+
+fn lot_taken(l: &Value, qty: f64) -> Value {
+    json!({"lotId": clean_text(l.get("id")), "lot": clean_text(l.get("lot")), "expiry": clean_text(l.get("expiry")), "qty": qty})
+}
+
+fn lot_set_qty(conn: &Connection, l: &Value, qty: f64) -> Result<(), String> {
+    let mut rec = l.clone();
+    rec["qty"] = json!(if qty.abs() < LOT_EPS { 0.0 } else { qty });
+    create_item(conn, "lots", &clean_text(l.get("id")), &rec)
+}
+
+// Saca `qty` piezas de un producto ANTES de cambiar su existencia: primero de
+// "Sin lote" y despues del lote que caduca antes (FEFO). `prefer` = id de un lote que
+// se quiere sacar primero (por ejemplo la merma de un lote caducado). En una venta
+// (allow_expired = false) nunca se toma un lote ya caducado. Devuelve de donde salio
+// cada pieza, para guardarlo en el movimiento. Sin lotes guardados no hace nada.
+fn lots_take(conn: &Connection, product: &Value, qty: f64, prefer: &str, allow_expired: bool) -> Result<Vec<Value>, String> {
+    let sku = clean_text(product.get("sku"));
+    let lots = lots_of(conn, &sku);
+    if qty <= LOT_EPS || (lots.is_empty() && prefer.is_empty()) { return Ok(vec![]); }
+    let name = clean_text(product.get("name"));
+    let today = local_today();
+    let mut need = qty;
+    let mut taken: Vec<Value> = vec![];
+    let mut expired_skipped: Option<Value> = None;
+    let mut used: Vec<String> = vec![];
+    if !prefer.is_empty() {
+        let l = lots.iter().find(|l| clean_text(l.get("id")) == prefer)
+            .ok_or_else(|| format!("Ese lote de \"{}\" ya no tiene piezas.", name))?;
+        let have = num_of(l.get("qty"));
+        let t = have.min(need);
+        lot_set_qty(conn, l, have - t)?;
+        taken.push(lot_taken(l, t));
+        used.push(prefer.to_string());
+        need -= t;
+    }
+    let loose = (num_of(product.get("stock")) - lots_total(&lots)).max(0.0);
+    if need > LOT_EPS && loose > LOT_EPS {
+        let t = loose.min(need);
+        taken.push(json!({"lotId": "", "lot": "", "expiry": "", "qty": t}));
+        need -= t;
+    }
+    for l in &lots {
+        if need <= LOT_EPS { break; }
+        let id = clean_text(l.get("id"));
+        if used.contains(&id) { continue; }
+        let exp = clean_text(l.get("expiry"));
+        if !allow_expired && !exp.is_empty() && exp < today {
+            if expired_skipped.is_none() { expired_skipped = Some(l.clone()); }
+            continue;
+        }
+        let have = num_of(l.get("qty"));
+        let t = have.min(need);
+        lot_set_qty(conn, l, have - t)?;
+        taken.push(lot_taken(l, t));
+        need -= t;
+    }
+    if need > LOT_EPS {
+        if let Some(e) = expired_skipped {
+            let lot = clean_text(e.get("lot"));
+            return Err(format!(
+                "CADUCADO: Solo quedan piezas caducadas de \"{}\" (lote {}, caducó el {}). No se pueden vender: sácalas como merma por caducidad.",
+                name, if lot.is_empty() { "sin código".to_string() } else { lot }, clean_text(e.get("expiry"))
+            ));
+        }
+        return Err(format!("Los lotes de \"{}\" no alcanzan para sacar {}. Revisa sus lotes en Caducidades.", name, fmt_qty(qty)));
+    }
+    Ok(taken)
+}
+
+// Agrega piezas a un lote (mismo codigo y misma caducidad se suman).
+fn lots_put(conn: &Connection, product: &Value, lot: &str, expiry: &str, qty: f64) -> Result<Value, String> {
+    let sku = clean_text(product.get("sku"));
+    let existing = lots_all_of(conn, &sku).into_iter()
+        .find(|l| clean_text(l.get("lot")) == lot && clean_text(l.get("expiry")) == expiry);
+    let rec = match existing {
+        Some(l) => { let mut r = l.clone(); r["qty"] = json!(num_of(l.get("qty")) + qty); r }
+        None => json!({
+            "id": format!("LOT-{}-{}", now_millis(), random_suffix()), "sku": sku,
+            "productName": clean_text(product.get("name")),
+            "lot": lot, "expiry": expiry, "qty": qty, "createdAt": now_iso()
+        }),
+    };
+    create_item(conn, "lots", &clean_text(rec.get("id")), &rec)?;
+    Ok(lot_taken(&rec, qty))
+}
+
+// Regresa piezas a los mismos lotes de donde salieron (cancelar una venta, eliminar
+// una salida o merma). Lo que salio de "Sin lote" vuelve solo al subir la existencia.
+fn lots_return(conn: &Connection, sku: &str, taken: &[Value]) -> Result<(), String> {
+    for t in taken {
+        let id = clean_text(t.get("lotId"));
+        let qty = num_of(t.get("qty"));
+        if id.is_empty() || qty <= LOT_EPS { continue; }
+        match get_item(conn, "lots", &id) {
+            Some(l) => lot_set_qty(conn, &l, num_of(l.get("qty")) + qty)?,
+            None => create_item(conn, "lots", &id, &json!({
+                "id": id, "sku": sku, "lot": clean_text(t.get("lot")), "expiry": clean_text(t.get("expiry")),
+                "qty": qty, "createdAt": now_iso()
+            }))?,
+        }
+    }
+    Ok(())
+}
+
+// Quita piezas de los lotes exactos de una entrada (eliminar esa entrada).
+fn lots_remove_exact(conn: &Connection, name: &str, taken: &[Value]) -> Result<(), String> {
+    for t in taken {
+        let id = clean_text(t.get("lotId"));
+        let qty = num_of(t.get("qty"));
+        if id.is_empty() || qty <= LOT_EPS { continue; }
+        let l = get_item(conn, "lots", &id).ok_or_else(|| format!("El lote de \"{}\" ya no existe.", name))?;
+        let have = num_of(l.get("qty"));
+        if have + LOT_EPS < qty {
+            let code = clean_text(l.get("lot"));
+            return Err(format!(
+                "No se puede eliminar: del lote {} de \"{}\" ya salieron piezas (quedan {} de {}). Registra una salida por lo que sí falta.",
+                if code.is_empty() { "sin código".to_string() } else { code }, name, fmt_qty(have), fmt_qty(qty)
+            ));
+        }
+        lot_set_qty(conn, &l, have - qty)?;
+    }
+    Ok(())
+}
+
+// Revisa la regla despues de cada cambio: si no se cumple, la operacion se deshace.
+fn lots_check(conn: &Connection, sku: &str, name: &str, stock_after: f64) -> Result<(), String> {
+    let total = lots_total(&lots_of(conn, sku));
+    if total > stock_after + LOT_EPS {
+        return Err(format!(
+            "No se guardó: los lotes de \"{}\" suman {} y la existencia quedaría en {}. Corrige primero los lotes (merma o salida del lote).",
+            name, fmt_qty(total), fmt_qty(stock_after)
+        ));
+    }
+    Ok(())
+}
+
+fn moves_of_sale(conn: &Connection, sale_id: &str) -> Vec<Value> {
+    let mut stmt = match conn.prepare("SELECT data FROM store_data WHERE store = 'moves' AND json_extract(data, '$.reference') = ?1 AND json_extract(data, '$.type') = 'venta'") {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let rows = match stmt.query_map(params![sale_id], |r| r.get::<_, String>(0)) { Ok(r) => r, Err(_) => return vec![] };
+    rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str::<Value>(&s).ok()).collect()
+}
+
+fn lots_in(v: Option<&Value>) -> Vec<Value> {
+    v.and_then(|x| x.as_array()).cloned().unwrap_or_default()
+}
+
+// Estado del modulo y lotes con piezas (para la pantalla de Caducidades).
+fn op_pharmacy_status(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str) -> Result<Value, String> {
+    let _user = current_user(true, conn, sessions, token)?.unwrap();
+    let local = get_item(conn, "pharmacy", "mode").map(|m| truthy_opt(m.get("enabled"))).unwrap_or(false);
+    Ok(json!({"ok": true, "enabled": pharmacy_enabled(conn), "local": local, "licenseModules": license_modules(conn), "today": local_today()}))
+}
+
+// Prender o apagar el modulo en esta caja (solo administrador). Apagarlo no borra lotes.
+fn op_pharmacy_set(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
+    let user = current_user(true, conn, sessions, token)?.unwrap();
+    assert_role(&user, &["admin"])?;
+    let enabled = truthy_opt(payload.get("enabled"));
+    create_item(conn, "pharmacy", "mode", &json!({"enabled": enabled, "by": display_or_username(&user), "at": now_iso()}))?;
+    op_pharmacy_status(conn, sessions, token)
+}
+
+fn all_lots_with_stock(conn: &Connection) -> Vec<Value> {
+    let mut v: Vec<Value> = list_items(conn, "lots").into_iter().filter(|l| num_of(l.get("qty")) > LOT_EPS).collect();
+    v.sort_by(|a, b| lot_order_key(a).cmp(&lot_order_key(b)));
+    v
 }
 
 fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
@@ -1707,9 +1988,26 @@ fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token
     if qty < 0.0 && after < -1e-9 {
         return Err(format!("No hay existencia suficiente: \"{}\" tiene {} y quieres sacar {}.", clean_text(product.get("name")), fmt_qty(before.max(0.0)), fmt_qty(-qty)));
     }
+    // v0.2.23: lote y caducidad de una entrada (modulo farmacia); en salida o merma,
+    // el lote que se quiere sacar (si no, sale el que caduca primero).
+    let lot_code = clean_lot_code(&clean_text(payload.get("lot")))?;
+    let expiry = clean_expiry(&clean_text(payload.get("expiry")))?;
+    let prefer_lot = clean_text(payload.get("lotId"));
+    // v0.2.27: "¿Lleva caducidad?" se contesta en la primera entrada y queda en el producto;
+    // si lleva, la entrada necesita lote y caducidad.
+    let pharmacy = pharmacy_enabled(conn);
+    let saved_mode = clean_expiry_mode(product.get("expiryMode"));
+    let answer = clean_expiry_mode(payload.get("expiryMode"));
+    let set_mode = pharmacy && qty > 0.0 && saved_mode.is_empty() && !answer.is_empty();
+    let mode_now = if saved_mode.is_empty() { answer.clone() } else { saved_mode.clone() };
+    if pharmacy && qty > 0.0 && mode_now == "si" {
+        require_lot_and_expiry(&clean_text(product.get("name")), &lot_code, &expiry)?;
+    }
+    let with_lot = qty > 0.0 && (!lot_code.is_empty() || !expiry.is_empty()) && pharmacy;
+    let name = clean_text(product.get("name"));
     let cost = num_of(product.get("cost"));
     let id = format!("MOV-{}-{}", now_millis(), random_suffix());
-    let rec = json!({
+    let mut rec = json!({
         "id": id, "timestamp": now_iso(), "type": mtype, "sku": sku,
         "productName": clean_text(product.get("name")),
         "quantity": qty, "stockBefore": before, "stockAfter": after,
@@ -1718,7 +2016,15 @@ fn op_movement(conn: &Connection, sessions: &mut HashMap<String, Session>, token
         "user": display_or_username(&user), "authorizedBy": authorized_by, "notes": ""
     });
     all_or_nothing(conn, || {
-        patch_item(conn, "products", &sku, &json!({"stock": after}))?;
+        let lots = if with_lot {
+            vec![lots_put(conn, &product, &lot_code, &expiry, qty)?]
+        } else if qty < 0.0 {
+            lots_take(conn, &product, -qty, &prefer_lot, true)?
+        } else { vec![] };
+        if !lots.is_empty() { rec["lots"] = json!(lots); }
+        if set_mode { patch_item(conn, "products", &sku, &json!({"stock": after, "expiryMode": answer.clone()}))?; }
+        else { patch_item(conn, "products", &sku, &json!({"stock": after}))?; }
+        lots_check(conn, &sku, &name, after)?;
         create_item(conn, "moves", &id, &rec)
     })?;
     Ok(json!({"ok": true, "movement": rec}))
@@ -1768,7 +2074,10 @@ fn op_delete_movement(conn: &Connection, sessions: &mut HashMap<String, Session>
         (json!(current), json!(corrected))
     } else { (json!(""), json!("")) };
     let del_id = format!("MOV-DEL-{}-{}", now_millis(), random_suffix());
-    let rec = json!({
+    // v0.2.23: los lotes que toco el movimiento se deshacen igual
+    let mv_lots = lots_in(mv.get("lots"));
+    let mv_name = clean_text(mv.get("productName"));
+    let mut rec = json!({
         "id": del_id, "timestamp": now_iso(), "type": "eliminacion_movimiento", "sku": mv_sku,
         "productName": clean_text(mv.get("productName")),
         "quantity": -mv_qty, "stockBefore": stock_before, "stockAfter": stock_after,
@@ -1777,8 +2086,13 @@ fn op_delete_movement(conn: &Connection, sessions: &mut HashMap<String, Session>
         "user": display_or_username(&user), "authorizedBy": display_or_username(&admin_user), "notes": ""
     });
     // todo junto o nada: existencia corregida, movimiento borrado y su registro
+    if !mv_lots.is_empty() { rec["lots"] = json!(mv_lots.clone()); }
     all_or_nothing(conn, || {
-        if product.is_some() { patch_item(conn, "products", &mv_sku, &json!({"stock": stock_after.clone()}))?; }
+        if mv_qty > 0.0 { lots_remove_exact(conn, &mv_name, &mv_lots)?; } else { lots_return(conn, &mv_sku, &mv_lots)?; }
+        if product.is_some() {
+            patch_item(conn, "products", &mv_sku, &json!({"stock": stock_after.clone()}))?;
+            lots_check(conn, &mv_sku, &mv_name, num_of(Some(&stock_after)))?;
+        }
         delete_item(conn, "moves", &id)?;
         create_item(conn, "moves", &del_id, &rec)
     })?;
@@ -1810,7 +2124,10 @@ fn op_count(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &
     });
     all_or_nothing(conn, || {
     create_item(conn, "counts", &id, &rec)?;
+    // v0.2.23: si falta mercancia, sale de "Sin lote" y luego del que caduca antes
+    let lots = if diff < 0.0 { lots_take(conn, &product, -diff, "", true)? } else { vec![] };
     patch_item(conn, "products", &sku, &json!({"stock": counted}))?;
+    lots_check(conn, &sku, &clean_text(product.get("name")), counted)?;
     if diff != 0.0 {
         let mov_id = format!("MOV-{}-{}-{}", now_millis(), next_seq(), sku);
         let mov = json!({
@@ -1821,6 +2138,8 @@ fn op_count(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &
             "reason": "Conteo fisico", "reference": id,
             "user": auth_or_user, "authorizedBy": clean_text(payload.get("authorizedBy")), "notes": clean_text(payload.get("notes"))
         });
+        let mut mov = mov;
+        if !lots.is_empty() { mov["lots"] = json!(lots); }
         create_item(conn, "moves", &mov_id, &mov)?;
     }
     Ok(())
@@ -1881,7 +2200,7 @@ fn record_product_note(conn: &Connection, mtype: &str, product: &Value, before: 
 // No incluye la existencia (esa solo cambia por movimientos) ni activo/inactivo.
 fn product_changes(old: &Value, new: &Value) -> String {
     let mut out: Vec<String> = vec![];
-    for (key, label) in [("name", "Nombre"), ("barcode", "Código"), ("category", "Categoría"), ("presentation", "Presentación"), ("unit", "Unidad"), ("supplier", "Proveedor"), ("description", "Descripción")] {
+    for (key, label) in [("name", "Nombre"), ("barcode", "Código"), ("category", "Categoría"), ("presentation", "Presentación"), ("unit", "Unidad"), ("supplier", "Proveedor"), ("description", "Descripción"), ("ingredient", "Ingrediente activo"), ("expiryMode", "Lleva caducidad")] {
         let (a, b) = (clean_text(old.get(key)), clean_text(new.get(key)));
         if a != b { out.push(format!("{}: \"{}\" → \"{}\"", label, a, b)); }
     }
@@ -2001,6 +2320,7 @@ fn checkout_core(conn: &Connection, seller: &str, payload: &Value, terminal: &st
     let short = stock_shortages(conn, &items);
     if !short.is_empty() { return Err(short_message(&short)); }
     let negative: Vec<Value> = vec![];
+    let mut made_moves: Vec<Value> = vec![];
     all_or_nothing(conn, || {
         // se revisa otra vez dentro de la misma operacion
         let short = stock_shortages(conn, &items);
@@ -2011,21 +2331,31 @@ fn checkout_core(conn: &Connection, seller: &str, payload: &Value, terminal: &st
             let qty = num_of(line.get("qty"));
             let before = num_of(product.get("stock"));
             let after = before - qty;
+            // v0.2.23: con lotes, sale primero "Sin lote" y luego el que caduca antes; nunca uno caducado
+            let lots = lots_take(conn, &product, qty, "", false)?;
             patch_item(conn, "products", &sku, &json!({"stock": after}))?;
+            lots_check(conn, &sku, &clean_text(product.get("name")), after)?;
             let mov_id = format!("MOV-{}-{}-{}", now_millis(), next_seq(), sku);
             let cost = num_of(product.get("cost"));
-            let mov = json!({
+            let mut mov = json!({
                 "id": mov_id, "timestamp": timestamp, "type": "venta", "sku": sku,
                 "productName": clean_text(product.get("name")),
                 "quantity": -qty, "stockBefore": before, "stockAfter": after,
                 "unitCost": cost, "totalCost": -cost * qty,
                 "reason": "Venta POS", "reference": id, "user": seller.to_string(), "notes": ""
             });
+            if !lots.is_empty() { mov["lots"] = json!(lots); }
             create_item(conn, "moves", &mov_id, &mov)?;
+            made_moves.push(mov);
         }
         create_item(conn, "sales", &id, &sale)
     })?;
-    Ok(json!({"ok": true, "sale": sale, "negativeStock": negative}))
+    // v0.2.24: lo que cambio con esta venta (ya guardado), para que la pantalla se
+    // actualice sin volver a cargar todo: productos vendidos, sus movimientos y sus lotes.
+    let skus: Vec<String> = items.iter().map(|l| clean_text(l.get("sku"))).collect();
+    let products: Vec<Value> = skus.iter().filter_map(|k| get_item(conn, "products", k)).collect();
+    let lots: Vec<Value> = skus.iter().flat_map(|k| lots_all_of(conn, k)).filter(|l| num_of(l.get("qty")) > LOT_EPS).collect();
+    Ok(json!({"ok": true, "sale": sale, "negativeStock": negative, "products": products, "moves": made_moves, "lots": lots, "lotSkus": skus}))
 }
 
 fn op_cancel_sale(conn: &Connection, sessions: &mut HashMap<String, Session>, token: &str, payload: &Value) -> Result<Value, String> {
@@ -2054,6 +2384,8 @@ fn op_cancel_sale(conn: &Connection, sessions: &mut HashMap<String, Session>, to
     let mut restored: Vec<Value> = vec![];
     let mut skipped: Vec<String> = vec![];
     let timestamp = now_iso();
+    // v0.2.23: lotes de donde salio cada producto (para regresarlos al mismo lote)
+    let sale_moves = moves_of_sale(conn, &id);
     // devolver inventario y marcar la venta cancelada: todo junto o nada
     all_or_nothing(conn, || {
         for line in &items {
@@ -2062,10 +2394,16 @@ fn op_cancel_sale(conn: &Connection, sessions: &mut HashMap<String, Session>, to
             if let Some(product) = get_item(conn, "products", &sku) {
                 let before = num_of(product.get("stock"));
                 let after = before + qty;
+                let lots: Vec<Value> = sale_moves.iter()
+                    .filter(|m| clean_text(m.get("sku")) == sku)
+                    .flat_map(|m| lots_in(m.get("lots")))
+                    .collect();
+                lots_return(conn, &sku, &lots)?;
                 patch_item(conn, "products", &sku, &json!({"stock": after}))?;
+                lots_check(conn, &sku, &clean_text(product.get("name")), after)?;
                 let mov_id = format!("MOV-DEV-{}-{}-{}", now_millis(), next_seq(), sku);
                 let cost = num_of(product.get("cost"));
-                let mov = json!({
+                let mut mov = json!({
                     "id": mov_id, "timestamp": timestamp, "type": "devolucion_venta", "sku": sku,
                     "productName": clean_text(line.get("name")),
                     "quantity": qty, "stockBefore": before, "stockAfter": after,
@@ -2073,6 +2411,7 @@ fn op_cancel_sale(conn: &Connection, sessions: &mut HashMap<String, Session>, to
                     "reason": format!("Cancelacion de venta {}", id), "reference": id,
                     "user": display_or_username(&user), "authorizedBy": display_or_username(&admin_user), "notes": ""
                 });
+                if !lots.is_empty() { mov["lots"] = json!(lots); }
                 create_item(conn, "moves", &mov_id, &mov)?;
                 restored.push(json!({"sku": sku, "qty": qty}));
             } else {
@@ -2147,6 +2486,8 @@ fn dispatch(op: &str, payload: &Value, token: &str, conn: &Connection, sessions:
         "open_cash_register" => op_open_cash_register(conn, sessions, token, payload),
         "cash_cut" => op_cash_cut(conn, sessions, token, payload),
         "lan_status" => op_lan_status(conn, sessions, token),
+        "pharmacy_status" => op_pharmacy_status(conn, sessions, token),
+        "pharmacy_set" => op_pharmacy_set(conn, sessions, token, payload),
         "lan_set" => op_lan_set(conn, sessions, token, payload),
         _ => Ok(json!({"ok": false, "error": "Operacion no reconocida"})),
     }
@@ -2610,8 +2951,11 @@ fn apply_stock_move(conn: &Connection, cmd_id: &str, payload: &Value) -> Result<
         return Err(format!("No hay existencia suficiente en la caja: \"{}\" tiene {} y la orden saca {}.", clean_text(product.get("name")), fmt_qty(before.max(0.0)), fmt_qty(qty)));
     }
     let cost = num_of(product.get("cost"));
+    // v0.2.23: una salida o merma desde el panel saca del lote que caduca primero
+    let lots = if delta < 0.0 { lots_take(conn, &product, -delta, "", true)? } else { vec![] };
     patch_item(conn, "products", &sku, &json!({"stock": after}))?;
-    let rec = json!({
+    lots_check(conn, &sku, &clean_text(product.get("name")), after)?;
+    let mut rec = json!({
         "id": id, "timestamp": now_iso(), "type": mtype, "sku": sku,
         "productName": clean_text(product.get("name")),
         "quantity": delta, "stockBefore": before, "stockAfter": after,
@@ -2619,6 +2963,7 @@ fn apply_stock_move(conn: &Connection, cmd_id: &str, payload: &Value) -> Result<
         "reason": reason, "reference": clean_text(payload.get("reference")),
         "user": panel_user(payload), "authorizedBy": "", "notes": "Desde el panel"
     });
+    if !lots.is_empty() { rec["lots"] = json!(lots); }
     create_item(conn, "moves", &id, &rec)?;
     Ok(true)
 }
@@ -3630,6 +3975,253 @@ mod tests {
     fn stock_of(conn: &Connection, sku: &str) -> f64 { num_of(get_item(conn, "products", sku).unwrap().get("stock")) }
 
 
+
+    // ---------- v0.2.23: lotes y caducidad (modulo farmacia) ----------
+    fn lot_qty(conn: &Connection, sku: &str, lot: &str) -> f64 {
+        lots_all_of(conn, sku).iter().filter(|l| clean_text(l.get("lot")) == lot).map(|l| num_of(l.get("qty"))).sum()
+    }
+    // La regla de siempre: lotes <= existencia, y existencia = suma de movimientos.
+    fn lots_invariant(conn: &Connection, sku: &str) {
+        let stock = stock_of(conn, sku);
+        let total = lots_total(&lots_of(conn, sku));
+        assert!(total <= stock + 1e-9, "los lotes ({}) no pueden pasar la existencia ({})", total, stock);
+        assert!(lots_all_of(conn, sku).iter().all(|l| num_of(l.get("qty")) >= -1e-9), "ningún lote en negativo");
+    }
+    fn day(offset: i64) -> String { (chrono::Local::now().date_naive() + chrono::Duration::days(offset)).format("%Y-%m-%d").to_string() }
+    fn farmacia() -> (Connection, HashMap<String, Session>, String) {
+        let (conn, mut s, t) = fresh();
+        dispatch("pharmacy_set", &json!({"enabled": true}), &t, &conn, &mut s).unwrap();
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        (conn, s, t)
+    }
+
+    // v0.2.27: "¿Lleva caducidad?" se guarda en el producto; si lleva, la entrada exige lote y caducidad
+    #[test]
+    fn lleva_caducidad_exige_lote_y_caducidad() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Ibuprofeno 400", 40.0, 2.0);
+        let before = get_item(&conn, "products", "MED-1").unwrap();
+        // primera entrada: contesta "Sí" pero sin lote -> no se guarda nada
+        let e = dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"expiryMode":"si","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0);
+        assert_eq!(clean_text(get_item(&conn, "products", "MED-1").unwrap().get("expiryMode")), "", "si falla, tampoco se guarda la respuesta");
+        // con lote S/L y fecha entra y la respuesta queda en el producto
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"expiryMode":"Sí","lot":"s/l","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        let p = get_item(&conn, "products", "MED-1").unwrap();
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, "MED-1"), 7.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "S/L"), 5.0);
+        for k in ["name", "barcode", "price", "cost", "category"] { assert_eq!(p.get(k), before.get(k), "{} intacto", k); }
+        // siguientes entradas: ya no se contesta, pero sigue pidiendo lote
+        let e = dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"lot":"A1","reason":"Compra"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        // la respuesta no se puede cambiar desde una entrada
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"expiryMode":"no","lot":"A1","expiry":day(30),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", "MED-1").unwrap().get("expiryMode")), "si");
+        // salidas y mermas no piden lote
+        dispatch("movement", &json!({"type":"merma","sku":"MED-1","quantity":1,"reason":"Roto"}), &t, &conn, &mut s).unwrap();
+        lots_invariant(&conn, "MED-1");
+        // "No": entra sin lote, como siempre
+        put(&conn, "GAS-1", "751", "Gasas", 10.0, 0.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"GAS-1","quantity":4,"expiryMode":"no","reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", "GAS-1").unwrap().get("expiryMode")), "no");
+        assert!(lots_all_of(&conn, "GAS-1").is_empty());
+        // un producto sin contestar (como los de antes) entra igual que siempre
+        put(&conn, "OLD-1", "752", "Algodón", 12.0, 1.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"OLD-1","quantity":2,"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "OLD-1"), 3.0);
+    }
+
+    #[test]
+    fn alta_con_caducidad_e_ingrediente() {
+        let (conn, mut s, t) = farmacia();
+        let rec = |extra: Value| { let mut r = json!({"barcode":"7501","name":"Paracetamol 500","category":"General","price":30,"cost":12,"stock":10,"minStock":2,"expiryMode":"si","ingredient":"Paracetamol"}); for (k, v) in extra.as_object().unwrap() { r[k] = v.clone(); } r };
+        let e = dispatch("save_product", &json!({"record": rec(json!({})), "mode":"new"}), &t, &conn, &mut s).unwrap_err();
+        assert!(e.starts_with("LOTE_REQUERIDO:"), "{}", e);
+        assert!(list_items(&conn, "products").is_empty(), "si falta el lote no se da de alta nada");
+        let r = dispatch("save_product", &json!({"record": rec(json!({"lot":"L77","expiry":day(300)})), "mode":"new"}), &t, &conn, &mut s).unwrap();
+        let sku = clean_text(r["product"].get("sku"));
+        let p = get_item(&conn, "products", &sku).unwrap();
+        assert_eq!(clean_text(p.get("ingredient")), "Paracetamol");
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, &sku), 10.0);
+        assert_eq!(lot_qty(&conn, &sku, "L77"), 10.0);
+        lots_invariant(&conn, &sku);
+        // en 0 solo se guarda la respuesta (el lote se pide en la primera entrada)
+        dispatch("save_product", &json!({"record": rec(json!({"barcode":"7502","name":"Naproxeno","stock":0})), "mode":"new"}), &t, &conn, &mut s).unwrap();
+        // editar sin mandar los campos nuevos los conserva; mandarlos los cambia y queda anotado
+        dispatch("save_product", &json!({"record": {"barcode":"7501","name":"Paracetamol 500","category":"General","price":31,"cost":12,"minStock":2}, "editingSku": sku, "mode":"edit"}), &t, &conn, &mut s).unwrap();
+        let p = get_item(&conn, "products", &sku).unwrap();
+        assert_eq!(clean_text(p.get("ingredient")), "Paracetamol");
+        assert_eq!(clean_text(p.get("expiryMode")), "si");
+        assert_eq!(stock_of(&conn, &sku), 10.0, "editar nunca cambia la existencia");
+        dispatch("save_product", &json!({"record": {"barcode":"7501","name":"Paracetamol 500","category":"General","price":31,"cost":12,"minStock":2,"ingredient":"Acetaminofén","expiryMode":""}, "editingSku": sku, "mode":"edit"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(clean_text(get_item(&conn, "products", &sku).unwrap().get("ingredient")), "Acetaminofén");
+        let ed = list_items(&conn, "moves").into_iter().filter(|m| clean_text(m.get("type")) == "edicion_producto").last().unwrap();
+        assert!(clean_text(ed.get("notes")).contains("Ingrediente activo"), "{}", clean_text(ed.get("notes")));
+        // sin el modo farmacia, "lleva caducidad" no pide lote
+        let (conn2, mut s2, t2) = fresh();
+        dispatch("save_product", &json!({"record": rec(json!({})), "mode":"new"}), &t2, &conn2, &mut s2).unwrap();
+        assert_eq!(list_items(&conn2, "products").len(), 1);
+    }
+
+    #[test]
+    fn lotes_sin_modulo_todo_queda_igual() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "MED-1", "750", "Paracetamol 500", 30.0, 10.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        // sin el modulo, el lote que llegue se ignora: no se crea ningun lote
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"lot":"A1","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert!(lots_all_of(&conn, "MED-1").is_empty());
+        dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"MED-1","qty":3}],"payments":{"Efectivo":90.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 12.0);
+        let ventas: Vec<Value> = list_items(&conn, "moves").into_iter().filter(|m| clean_text(m.get("type")) == "venta").collect();
+        assert!(ventas[0].get("lots").is_none(), "una tienda sin lotes no guarda nada nuevo en sus movimientos");
+        let st = dispatch("data", &json!({}), &t, &conn, &mut s).unwrap();
+        assert_eq!(st["pharmacy"], false);
+    }
+
+    #[test]
+    fn lotes_entrada_y_venta_fefo() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Amoxicilina 500", 80.0, 4.0); // 4 piezas de antes: "Sin lote"
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"lot":"b2","expiry":day(200),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":3,"lot":"A1","expiry":day(40),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 12.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "B2"), 5.0, "el lote se guarda en mayusculas");
+        // venta de 6: 4 de "Sin lote" y 2 del que caduca antes (A1)
+        dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"MED-1","qty":6}],"payments":{"Efectivo":480.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 6.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "A1"), 1.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "B2"), 5.0);
+        let v = list_items(&conn, "moves").into_iter().find(|m| clean_text(m.get("type")) == "venta").unwrap();
+        let lots = v["lots"].as_array().unwrap();
+        assert_eq!(lots.len(), 2);
+        assert_eq!(lots[0]["lot"], "");
+        assert_eq!(lots[0]["qty"].as_f64().unwrap(), 4.0);
+        assert_eq!(lots[1]["lot"], "A1");
+        lots_invariant(&conn, "MED-1");
+        // misma entrada (mismo lote y fecha) se suma al lote que ya existe
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":2,"lot":"A1","expiry":day(40),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lots_all_of(&conn, "MED-1").iter().filter(|l| clean_text(l.get("lot")) == "A1").count(), 1);
+        assert_eq!(lot_qty(&conn, "MED-1", "A1"), 3.0);
+        lots_invariant(&conn, "MED-1");
+    }
+
+    #[test]
+    fn lotes_no_se_vende_lo_caducado() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Ambroxol jarabe", 60.0, 0.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":2,"lot":"VIEJO","expiry":day(-3),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"lot":"NUEVO","expiry":day(100),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        // 1 pieza: sale del lote bueno, aunque el caducado venza antes
+        dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"MED-1","qty":1}],"payments":{"Efectivo":60.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lot_qty(&conn, "MED-1", "NUEVO"), 0.0);
+        // ya solo hay caducadas: se rechaza el ticket completo y no se toca nada
+        let before_moves = list_items(&conn, "moves").len();
+        let err = dispatch("checkout", &json!({"clientId":"V2","items":[{"sku":"MED-1","qty":1}],"payments":{"Efectivo":60.0}}), &t, &conn, &mut s).unwrap_err();
+        assert!(err.starts_with("CADUCADO:"), "{}", err);
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "VIEJO"), 2.0);
+        assert_eq!(list_items(&conn, "moves").len(), before_moves);
+        assert!(get_item(&conn, "sales", "V2").is_none());
+        // la merma del lote caducado si se puede
+        let viejo = lots_of(&conn, "MED-1").into_iter().find(|l| clean_text(l.get("lot")) == "VIEJO").unwrap();
+        dispatch("movement", &json!({"type":"merma","sku":"MED-1","quantity":2,"lotId":viejo["id"],"reason":"Caducado"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 0.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "VIEJO"), 0.0);
+        lots_invariant(&conn, "MED-1");
+    }
+
+    #[test]
+    fn lotes_cancelar_venta_regresa_al_mismo_lote() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Omeprazol", 50.0, 0.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":2,"lot":"A","expiry":day(30),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"lot":"B","expiry":day(300),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"MED-1","qty":4}],"payments":{"Efectivo":200.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lot_qty(&conn, "MED-1", "A"), 0.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "B"), 3.0);
+        dispatch("cancel_sale", &json!({"id":"V1"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 7.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "A"), 2.0, "regresa al lote A, no al mas nuevo");
+        assert_eq!(lot_qty(&conn, "MED-1", "B"), 5.0);
+        lots_invariant(&conn, "MED-1");
+    }
+
+    #[test]
+    fn lotes_eliminar_movimientos_y_conteo() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Loratadina", 40.0, 3.0);
+        let r = dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":4,"lot":"L1","expiry":day(60),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        let entrada = clean_text(r["movement"].get("id"));
+        let l1 = clean_text(lots_of(&conn, "MED-1")[0].get("id"));
+        // salen 2 piezas del lote L1: ya no se puede eliminar la entrada completa
+        dispatch("movement", &json!({"type":"merma","sku":"MED-1","quantity":2,"lotId":l1,"reason":"Roto"}), &t, &conn, &mut s).unwrap();
+        let err = dispatch("delete_movement", &json!({"id": entrada}), &t, &conn, &mut s).unwrap_err();
+        assert!(err.contains("ya salieron piezas"), "{}", err);
+        assert_eq!(stock_of(&conn, "MED-1"), 5.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "L1"), 2.0);
+        // una merma del lote y luego eliminarla: vuelve al mismo lote
+        let r = dispatch("movement", &json!({"type":"merma","sku":"MED-1","quantity":1,"lotId":l1,"reason":"Roto"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lot_qty(&conn, "MED-1", "L1"), 1.0);
+        dispatch("delete_movement", &json!({"id": clean_text(r["movement"].get("id"))}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lot_qty(&conn, "MED-1", "L1"), 2.0);
+        assert_eq!(stock_of(&conn, "MED-1"), 5.0);
+        // entrada sin lote (va a "Sin lote") y conteos que encuentran menos: sale primero de "Sin lote"
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":3,"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        dispatch("count", &json!({"sku":"MED-1","countedStock":3}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 3.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "L1"), 2.0, "el conteo saca primero lo que no tiene lote");
+        dispatch("count", &json!({"sku":"MED-1","countedStock":1}), &t, &conn, &mut s).unwrap();
+        assert_eq!(lot_qty(&conn, "MED-1", "L1"), 1.0);
+        lots_invariant(&conn, "MED-1");
+    }
+
+    #[test]
+    fn lotes_ordenes_del_panel_y_secuencia_larga() {
+        let (conn, mut s, t) = farmacia();
+        put(&conn, "MED-1", "750", "Naproxeno", 35.0, 2.0);
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":5,"lot":"P1","expiry":day(20),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        // merma desde el panel: sale de "Sin lote" y luego del lote
+        assert_eq!(apply_command(&conn, &json!({"id":"99999999-aaaa-4bbb-8ccc-000000000001","type":"stock_move","payload":{"internal_id":"MED-1","type":"merma","quantity":3,"reason":"Caducado"}})).0, "aplicado");
+        assert_eq!(stock_of(&conn, "MED-1"), 4.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "P1"), 4.0);
+        lots_invariant(&conn, "MED-1");
+        // secuencia mezclada: la existencia siempre es la suma de sus movimientos y los lotes nunca la pasan
+        for i in 0..20 {
+            let sku = "MED-1";
+            match i % 5 {
+                0 => { dispatch("movement", &json!({"type":"entrada_compra","sku":sku,"quantity":3,"lot":format!("S{}", i % 3),"expiry":day(10 + i),"reason":"Compra"}), &t, &conn, &mut s).unwrap(); }
+                1 => { let _ = dispatch("checkout", &json!({"clientId":format!("VS{}", i),"items":[{"sku":sku,"qty":2}],"payments":{"Efectivo":70.0}}), &t, &conn, &mut s); }
+                2 => { dispatch("movement", &json!({"type":"entrada_compra","sku":sku,"quantity":1,"reason":"Compra"}), &t, &conn, &mut s).unwrap(); }
+                3 => { let _ = dispatch("movement", &json!({"type":"salida_manual","sku":sku,"quantity":1,"reason":"Consumo"}), &t, &conn, &mut s); }
+                _ => { let _ = dispatch("cancel_sale", &json!({"id":format!("VS{}", i - 3)}), &t, &conn, &mut s); }
+            }
+            lots_invariant(&conn, sku);
+        }
+        let moves = list_items(&conn, "moves");
+        let mut ms: Vec<&Value> = moves.iter().filter(|m| clean_text(m.get("sku")) == "MED-1").collect();
+        ms.sort_by(|a, b| clean_text(a.get("timestamp")).cmp(&clean_text(b.get("timestamp"))));
+        let sum: f64 = ms.iter().map(|m| num_of(m.get("quantity"))).sum();
+        assert!((2.0 + sum - stock_of(&conn, "MED-1")).abs() < 1e-9, "existencia = inicial + movimientos");
+    }
+
+    #[test]
+    fn lotes_solo_el_admin_prende_el_modulo() {
+        let (conn, mut s, t) = fresh();
+        dispatch("save_user", &json!({"username":"5678","password":"5678","displayName":"Cajera","role":"cajero","active":true}), &t, &conn, &mut s).unwrap();
+        let r = dispatch("login", &json!({"code":"5678"}), "", &conn, &mut s).unwrap();
+        let tc = r["sessionToken"].as_str().unwrap().to_string();
+        assert!(dispatch("pharmacy_set", &json!({"enabled": true}), &tc, &conn, &mut s).is_err());
+        assert!(!pharmacy_enabled(&conn));
+        dispatch("pharmacy_set", &json!({"enabled": true}), &t, &conn, &mut s).unwrap();
+        assert!(pharmacy_enabled(&conn));
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE store IN ('lots','pharmacy')", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "los lotes todavia no suben a la nube");
+    }
+
     // ---------- preticket para el panel ----------
 
     #[test]
@@ -4331,6 +4923,11 @@ mod tests {
         assert_eq!(n["saleTitle"], "Ticket de venta");
         assert_eq!(n["cutZTitle"], "Corte de caja · Corte Z");
         // y lo que se guarda desde la pestaña nueva se respeta
+        // v0.2.26: el tema elegido se guarda; vacio si nunca se eligio o si no es uno conocido
+        assert_eq!(n["theme"], "");
+        assert_eq!(normalize_settings(&json!({"theme":"Farmacia"}))["theme"], "farmacia");
+        assert_eq!(normalize_settings(&json!({"theme":"cafeteria"}))["theme"], "cafeteria");
+        assert_eq!(normalize_settings(&json!({"theme":"<script>"}))["theme"], "");
         let m = normalize_settings(&json!({"printPaperWidth":"80","printCompact":false,"saleShowIva":false,"cutXShowIva":true,"cutZFooter":"Firma del encargado","printFontSize":9}));
         assert_eq!(m["printPaperWidth"], "80");
         assert_eq!(m["printCompact"], false);
@@ -4445,6 +5042,52 @@ mod tests {
     }
 
     // ---------- metodo de descuento (prioridad del dueño) ----------
+
+    // v0.2.24: la pantalla ya no recarga todo despues de cobrar; usa lo que devuelve el cobro.
+    // Eso tiene que ser exactamente lo que quedo guardado.
+    #[test]
+    fn el_cobro_devuelve_la_existencia_y_los_movimientos_que_guardo() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "A1", "111", "Agua", 12.0, 10.0);
+        put(&conn, "B1", "222", "Refresco", 18.0, 5.0);
+        put(&conn, "C1", "333", "Pan", 9.0, 7.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        let r = dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"A1","qty":2},{"sku":"B1","qty":1},{"sku":"A1","qty":1}],"payments":{"Efectivo":54.0}}), &t, &conn, &mut s).unwrap();
+        let prods = r["products"].as_array().unwrap();
+        assert_eq!(prods.len(), 2, "solo los productos vendidos (lineas repetidas unidas)");
+        for p in prods {
+            let sku = clean_text(p.get("sku"));
+            assert_eq!(num_of(p.get("stock")), stock_of(&conn, &sku), "la existencia devuelta es la guardada ({})", sku);
+        }
+        assert_eq!(stock_of(&conn, "A1"), 7.0);
+        assert_eq!(stock_of(&conn, "B1"), 4.0);
+        assert_eq!(stock_of(&conn, "C1"), 7.0, "lo que no se vendio no se toca");
+        let moves = r["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2);
+        for m in moves {
+            let id = clean_text(m.get("id"));
+            assert_eq!(get_item(&conn, "moves", &id).unwrap(), *m, "el movimiento devuelto es el guardado");
+            assert_eq!(clean_text(m.get("reference")), "V1");
+        }
+        assert_eq!(r["sale"], get_item(&conn, "sales", "V1").unwrap());
+        // reintento con el mismo folio: no descuenta y no manda cambios (la pantalla recarga)
+        let again = dispatch("checkout", &json!({"clientId":"V1","items":[{"sku":"A1","qty":3}],"payments":{"Efectivo":36.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert!(again.get("products").is_none());
+        assert_eq!(stock_of(&conn, "A1"), 7.0);
+        // farmacia: devuelve los lotes que quedaron del producto vendido
+        dispatch("pharmacy_set", &json!({"enabled": true}), &t, &conn, &mut s).unwrap();
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"C1","quantity":3,"lot":"L1","expiry":day(60),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        let r2 = dispatch("checkout", &json!({"clientId":"V2","items":[{"sku":"C1","qty":8}],"payments":{"Efectivo":72.0}}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "C1"), 2.0);
+        let lots = r2["lots"].as_array().unwrap();
+        assert_eq!(lots.len(), 1);
+        assert_eq!(num_of(lots[0].get("qty")), lot_qty(&conn, "C1", "L1"));
+        assert_eq!(lot_qty(&conn, "C1", "L1"), 2.0, "salio primero lo que no tenia lote");
+        // un cobro rechazado no devuelve nada y no mueve nada
+        assert!(dispatch("checkout", &json!({"clientId":"V3","items":[{"sku":"B1","qty":99}],"payments":{"Efectivo":1782.0}}), &t, &conn, &mut s).is_err());
+        assert_eq!(stock_of(&conn, "B1"), 4.0);
+    }
 
     #[test]
     fn el_cobro_descuenta_exacto_aunque_lleguen_lineas_repetidas_o_sin_existencia() {
@@ -5123,6 +5766,63 @@ mod tests {
     fn days(n: i64) -> chrono::Duration { chrono::Duration::days(n) }
     fn state_of(conn: &Connection) -> String { clean_text(license_status_at(conn, Utc::now(), "0.2.14").get("state")) }
 
+    // v0.2.23 + migracion 20261222000000: el superadmin enciende "farmacia" en Licencias y la
+    // caja lo recibe en su licencia firmada (pos_license manda "modules").
+    #[test]
+    fn farmacia_se_enciende_y_se_apaga_con_la_licencia() {
+        let (conn, mut s, t) = fresh();
+        put(&conn, "MED-1", "750", "Paracetamol 500", 30.0, 0.0);
+        dispatch("open_cash_register", &json!({"openingAmount": 100}), &t, &conn, &mut s).unwrap();
+        // licencia de antes (sin "modules") y licencia con la lista vacia: apagado
+        give(&conn, &lic(today() + days(20), false));
+        assert!(!pharmacy_enabled(&conn));
+        let mut l = lic(today() + days(20), false);
+        l["modules"] = json!([]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        // una licencia alterada (sin firma valida) no enciende nada
+        let mut fake = l.clone();
+        fake["modules"] = json!(["farmacia"]);
+        let (_, sig_vieja) = signed(&l);
+        assert!(store_signed_license(&conn, &fake.to_string(), &sig_vieja).is_err());
+        assert!(!pharmacy_enabled(&conn));
+        // un modulo que la caja no conoce no enciende farmacia
+        l["modules"] = json!(["otro"]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        // encendido desde el panel
+        l["modules"] = json!(["Farmacia"]);
+        give(&conn, &l);
+        assert!(pharmacy_enabled(&conn), "se reconoce sin importar mayusculas");
+        let st = dispatch("pharmacy_status", &json!({}), &t, &conn, &mut s).unwrap();
+        assert_eq!(st["enabled"], true);
+        assert_eq!(st["local"], false, "no se prendio a mano en la caja");
+        // v0.2.26: la pantalla sabe que la enciende la licencia (casilla con palomita y tema Farmacia)
+        let d = dispatch("data", &json!({}), &t, &conn, &mut s).unwrap();
+        assert_eq!(d["pharmacy"], true);
+        assert_eq!(d["pharmacyLicense"], true);
+        assert_eq!(d["pharmacyLocal"], false);
+        // el administrador de la caja no lo apaga mientras la licencia lo traiga
+        dispatch("pharmacy_set", &json!({"enabled": false}), &t, &conn, &mut s).unwrap();
+        assert!(pharmacy_enabled(&conn));
+        // con el modulo encendido las entradas guardan lote y caducidad, y la existencia sube exacto
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":2,"lot":"V1","expiry":day(-1),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "V1"), 2.0);
+        // apagado desde el panel: ya no pide lote, pero los lotes se quedan y lo caducado sigue sin venderse
+        l["modules"] = json!([]);
+        give(&conn, &l);
+        assert!(!pharmacy_enabled(&conn));
+        assert_eq!(lot_qty(&conn, "MED-1", "V1"), 2.0, "apagar no borra lotes");
+        let err = dispatch("checkout", &json!({"clientId":"VF1","items":[{"sku":"MED-1","qty":1}],"payments":{"Efectivo":30.0}}), &t, &conn, &mut s).unwrap_err();
+        assert!(err.starts_with("CADUCADO:"), "{}", err);
+        assert_eq!(stock_of(&conn, "MED-1"), 2.0, "el rechazo no mueve la existencia");
+        dispatch("movement", &json!({"type":"entrada_compra","sku":"MED-1","quantity":1,"lot":"X9","expiry":day(90),"reason":"Compra"}), &t, &conn, &mut s).unwrap();
+        assert_eq!(stock_of(&conn, "MED-1"), 3.0);
+        assert_eq!(lot_qty(&conn, "MED-1", "X9"), 0.0, "apagado, la entrada no crea lote");
+        lots_invariant(&conn, "MED-1");
+    }
+
     #[test]
     fn la_licencia_avisa_3_dias_antes_y_solo_bloquea_con_el_bloqueo_encendido() {
         let (conn, mut s, t) = fresh();
@@ -5322,6 +6022,7 @@ mod tests {
                     let d = num_of(payload.get("days")) as i64;
                     let mut l = lic(today() + days(d), truthy_opt(payload.get("enforce")));
                     if let Some(mv) = payload.get("minVersion") { l["min_version"] = mv.clone(); }
+                    if let Some(m) = payload.get("modules") { l["modules"] = m.clone(); }
                     give(&conn, &l);
                     license_status(&conn)
                 }
